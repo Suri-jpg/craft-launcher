@@ -255,6 +255,28 @@ impl VerifiedCatalog {
 
 /// Runtime catalog, with the compiled suite as the offline/invalid-response fallback.
 pub fn apps() -> &'static [CraftApp] {
+    #[cfg(target_os = "android")]
+    {
+        static ANDROID_APPS: OnceLock<Vec<CraftApp>> = OnceLock::new();
+        return ANDROID_APPS.get_or_init(|| {
+            let mut out = Vec::new();
+            for (id, repo, bundle) in [
+                ("effectcraft", "Suri-jpg/effectcraft", "ai.storyteller.effectcraft.tablet"),
+                ("filmcraft", "Suri-jpg/filmcraft", "ai.storyteller.filmcraft.tablet"),
+                ("vectorcraft", "Suri-jpg/vectorcraft", "ai.storyteller.vectorcraft.tablet"),
+                ("photocraft", "Suri-jpg/photocraft", "ai.storyteller.photocraft.tablet"),
+            ] {
+                if let Some(base) = SUITE.iter().find(|a| a.id == id) {
+                    let mut app = *base;
+                    app.repo = repo;
+                    app.bundle = Some(bundle);
+                    out.push(app);
+                }
+            }
+            out
+        });
+    }
+    #[cfg(not(target_os = "android"))]
     ACTIVE.get().map_or(&SUITE, |s| s.apps.as_slice())
 }
 pub fn details(id: &str) -> Option<&'static AppDetails> {

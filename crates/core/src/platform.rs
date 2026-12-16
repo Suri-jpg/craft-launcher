@@ -75,7 +75,13 @@ impl PackageKind {
             Self::Msi => "Installer (.msi)",
             Self::PortableZip => "Portable (.zip)",
             Self::Dmg => "Disk image (.dmg)",
-            Self::AppImage => "AppImage",
+            Self::AppImage => {
+                if cfg!(target_os = "android") {
+                    "Android APK (.apk)"
+                } else {
+                    "AppImage"
+                }
+            }
             Self::Deb => "Debian package (.deb)",
             Self::Rpm => "RPM package (.rpm)",
             Self::ArchPkg => "Arch package (.pkg.tar.zst)",
@@ -149,7 +155,7 @@ impl Platform {
             Os::Windows
         } else if cfg!(target_os = "macos") {
             Os::MacOs
-        } else if cfg!(target_os = "linux") {
+        } else if cfg!(target_os = "linux") || cfg!(target_os = "android") {
             Os::Linux
         } else if cfg!(target_os = "freebsd") {
             Os::FreeBsd
@@ -311,15 +317,26 @@ pub fn parse_asset_name(name: &str, stems: &[&str]) -> Option<AssetName> {
 /// The best asset of `release` for `platform`, trying `kinds` in order and, within a kind, the
 /// platform's tokens in order (native before emulated).
 pub fn pick_asset<'a>(release: &'a Release, stems: &[&str], platform: Platform, kinds: &[PackageKind]) -> Option<(&'a Asset, PackageKind)> {
-    let parsed: Vec<(&Asset, AssetName)> = release.assets.iter().filter_map(|a| parse_asset_name(&a.name, stems).map(|n| (a, n))).collect();
-    for kind in kinds {
-        for token in platform.tokens() {
-            if let Some((asset, _)) = parsed.iter().find(|(_, n)| n.kind == *kind && n.token == *token) {
-                return Some((asset, *kind));
+    #[cfg(target_os = "android")]
+    {
+        let _ = (stems, platform, kinds);
+        if let Some(asset) = release.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".apk")) {
+            return Some((asset, PackageKind::AppImage));
+        }
+        return None;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let parsed: Vec<(&Asset, AssetName)> = release.assets.iter().filter_map(|a| parse_asset_name(&a.name, stems).map(|n| (a, n))).collect();
+        for kind in kinds {
+            for token in platform.tokens() {
+                if let Some((asset, _)) = parsed.iter().find(|(_, n)| n.kind == *kind && n.token == *token) {
+                    return Some((asset, *kind));
+                }
             }
         }
+        None
     }
-    None
 }
 
 #[cfg(test)]

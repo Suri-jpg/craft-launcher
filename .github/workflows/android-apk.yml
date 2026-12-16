@@ -1,0 +1,117 @@
+name: Android Tablet APK
+
+on:
+  push:
+    branches: [android-tablet]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-tablet:
+    name: Build & Verify Android Tablet APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Install host Linux build headers for workspace checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev \
+            libasound2-dev zip unzip
+
+      - name: Install Rust 1.95.0 toolchain & aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          targets: aarch64-linux-android
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Ensure Android SDK platform 35, build-tools 35.0.0, and NDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK" -name sdkmanager -type f | head -n 1)"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Run Clippy on host & Android target
+        run: |
+          cargo clippy --no-deps -p craft-launcher-android --lib -- -D warnings
+          cargo check -p artcraft-launcher-ui-egui --lib
+          cargo ndk -t arm64-v8a --platform 26 clippy --no-deps -p craft-launcher-android --lib -- -D warnings
+
+      - name: Run unit tests for Android Launcher backend
+        run: |
+          cargo test -p craft-launcher-android --lib
+
+      - name: Build, align, sign, and verify ARM64 Tablet APK
+        env:
+          ANDROID_SIGNING_KEYSTORE_B64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_B64 }}
+          ANDROID_SIGNING_STOREPASS: ${{ secrets.ANDROID_SIGNING_STOREPASS }}
+          ANDROID_SIGNING_KEYPASS: ${{ secrets.ANDROID_SIGNING_KEYPASS }}
+          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
+        run: |
+          chmod +x packaging/android/build-apk.sh
+          export ANDROID_VERSION_CODE=$(( 10000 + ${{ github.run_number }} * 100 ))
+          export ANDROID_VERSION_NAME="1.${{ github.run_number }}"
+          bash packaging/android/build-apk.sh
+          unzip -l dist/android/craftlauncher-android-tablet-arm64.apk | grep -E "classes.dex|lib/arm64-v8a/libcraft_launcher_android.so|AndroidManifest.xml"
+
+      - name: Prepare APK name & release notes
+        run: |
+          cp "dist/android/craftlauncher-android-tablet-arm64.apk" "dist/android/CraftLauncher-v1.${{ github.run_number }}.apk"
+          PREV_TAG="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
+          {
+            echo "## Novidades desta atualização (CraftLauncher v1.${{ github.run_number }})"
+            echo ""
+            if [[ -n "$PREV_TAG" ]]; then
+              git log --no-merges --pretty=format:"- %s" "${PREV_TAG}..HEAD" | head -n 20
+            else
+              git log --no-merges -n 10 --pretty=format:"- %s"
+            fi
+            echo ""
+            echo ""
+            echo "---"
+            echo "Instale o arquivo **CraftLauncher-v1.${{ github.run_number }}.apk** no seu tablet Android para instalar, atualizar, abrir, desinstalar e trocar versões do EffectCraft, FilmCraft, VectorCraft e PhotoCraft."
+          } > RELEASE_NOTES.md
+
+      - name: Upload CraftLauncher APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CraftLauncher-v1.${{ github.run_number }}
+          path: dist/android/CraftLauncher-v1.${{ github.run_number }}.apk
+          if-no-files-found: error
+
+      - name: Create Tag & GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: CraftLauncher v1.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          body_path: RELEASE_NOTES.md
+          files: dist/android/CraftLauncher-v1.${{ github.run_number }}.apk
+          prerelease: true
