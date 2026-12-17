@@ -303,10 +303,9 @@ impl eframe::App for AndroidShell {
             if let Some(ref path) = self.settings_path
                 && let Ok(encoded) = serde_json::to_string(&self.ui.settings)
                 && encoded != self.last_saved_settings
+                && std::fs::write(path, &encoded).is_ok()
             {
-                if std::fs::write(path, &encoded).is_ok() {
-                    self.last_saved_settings = encoded;
-                }
+                self.last_saved_settings = encoded;
             }
         }
         if self.last_font_sync.elapsed() >= Duration::from_secs(12) {
