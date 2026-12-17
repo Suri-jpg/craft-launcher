@@ -1,18 +1,28 @@
 package ai.storyteller.craftlauncher;
 
+import android.app.Activity;
 import android.app.NativeActivity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.StatFs;
+import android.provider.DocumentsContract;
 import android.provider.Settings;
+import android.system.Os;
 import android.text.InputType;
 import android.util.Log;
 import android.view.DisplayCutout;
@@ -37,8 +47,11 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -50,6 +63,9 @@ public class CraftLauncherActivity extends NativeActivity {
     private static final String ACTION_INSTALL_RESULT = "ai.storyteller.craftlauncher.INSTALL_RESULT";
     private static final String EXTRA_APP_ID = "craft_app_id";
     private static final String EXTRA_APK_PATH = "craft_apk_path";
+    private static final String NOTIF_CHANNEL_ID = "craft_updates";
+    private static final String PREFS_SHARED_FONTS = "craft_shared_fonts";
+    private static final int REQ_SHARED_FONTS = 0x4F01;
     private static final int MAX_REDIRECTS = 6;
 
     static {
@@ -67,6 +83,8 @@ public class CraftLauncherActivity extends NativeActivity {
     private final ConcurrentHashMap<String, AtomicBoolean> cancelledDownloads = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PendingInstall> pendingInstalls = new ConcurrentHashMap<>();
     private final AtomicInteger pendingRequestSeq = new AtomicInteger(1000);
+    private final AtomicInteger notifIdSeq = new AtomicInteger(200);
+    private final AtomicBoolean syncingFonts = new AtomicBoolean(false);
 
     private EditText imeBridgeView;
     private boolean receiverRegistered = false;
@@ -130,7 +148,7 @@ public class CraftLauncherActivity extends NativeActivity {
                 nativeOnJobFinished(appId, true, "");
                 nativeOnResume();
             } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
-                nativeOnJobFinished(appId, false, "Instalação cancelada.");
+                nativeOnJobFinished(appId, false, "install-cancelled");
             } else {
                 String friendly = (msg != null && !msg.isEmpty())
                         ? ("Falha na instalação: " + msg)
@@ -142,11 +160,39 @@ public class CraftLauncherActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        initAndroidEnv();
         super.onCreate(savedInstanceState);
         nativeRegisterActivity(this);
         registerInstallReceiver();
         installWindowInsetsListener();
         ensureImeBridgeView();
+    }
+
+    private void initAndroidEnv() {
+        try {
+            File home = getFilesDir();
+            File xdgData = new File(home, ".local/share");
+            File xdgConfig = new File(home, ".config");
+            File artcraftFonts = new File(xdgData, "artcraft/fonts");
+            File localFonts = new File(xdgData, "fonts");
+            if (!artcraftFonts.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                artcraftFonts.mkdirs();
+            }
+            if (!localFonts.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                localFonts.mkdirs();
+            }
+            if (!xdgConfig.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                xdgConfig.mkdirs();
+            }
+            Os.setenv("HOME", home.getAbsolutePath(), true);
+            Os.setenv("XDG_DATA_HOME", xdgData.getAbsolutePath(), true);
+            Os.setenv("XDG_CONFIG_HOME", xdgConfig.getAbsolutePath(), true);
+        } catch (Throwable t) {
+            Log.w(TAG, "initAndroidEnv failed", t);
+        }
     }
 
     @Override
@@ -155,6 +201,7 @@ public class CraftLauncherActivity extends NativeActivity {
         nativeRegisterActivity(this);
         nativeOnResume();
         resumePendingInstallsIfReady();
+        syncFontsToSharedFolder();
     }
 
     @Override
@@ -249,6 +296,14 @@ public class CraftLauncherActivity extends NativeActivity {
         });
     }
 
+    public String getFilesDirPath() {
+        return getFilesDir().getAbsolutePath();
+    }
+
+    public String getDeviceLocale() {
+        return Locale.getDefault().toLanguageTag();
+    }
+
     public String queryInstalledPackage(String packageName) {
         if (packageName == null || packageName.isEmpty()) {
             return null;
@@ -278,22 +333,223 @@ public class CraftLauncherActivity extends NativeActivity {
         }
     }
 
-    public String httpGetString(String urlStr) {
+    public String httpGetCached(String urlStr, String etag) {
         HttpURLConnection conn = null;
         try {
-            conn = openFollowingRedirects(urlStr, "application/vnd.github+json");
+            conn = openFollowingRedirects(urlStr, "application/vnd.github+json", etag);
             int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                return "304";
+            }
             InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
             String body = stream != null ? readAllUtf8(stream) : "";
             if (code < 200 || code >= 300) {
                 return "ERR:GitHub HTTP " + code;
             }
-            return body;
+            String respEtag = conn.getHeaderField("ETag");
+            if (respEtag == null) {
+                respEtag = "";
+            }
+            return "200|" + respEtag + "\n" + body;
         } catch (Throwable t) {
             return "ERR:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
         } finally {
             if (conn != null) {
                 conn.disconnect();
+            }
+        }
+    }
+
+    public String getStorageInfo() {
+        try {
+            File apkDir = new File(getCacheDir(), "apks");
+            long cacheBytes = sumDirBytes(apkDir);
+            StatFs stat = new StatFs(getCacheDir().getAbsolutePath());
+            long free = stat.getAvailableBytes();
+            long total = stat.getTotalBytes();
+            return apkDir.getAbsolutePath() + "|" + cacheBytes + "|" + free + "|" + total;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static long sumDirBytes(File dir) {
+        if (dir == null || !dir.exists()) {
+            return 0L;
+        }
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return 0L;
+        }
+        long total = 0L;
+        for (File f : files) {
+            if (f.isFile()) {
+                total += f.length();
+            } else if (f.isDirectory()) {
+                total += sumDirBytes(f);
+            }
+        }
+        return total;
+    }
+
+    public void clearDownloadCache() {
+        File apkDir = new File(getCacheDir(), "apks");
+        File[] files = apkDir.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File f : files) {
+            if (f.isFile()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    public void showNotification(final String title, final String body) {
+        runOnUiThread(() -> {
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null) {
+                    return;
+                }
+                if (Build.VERSION.SDK_INT >= 26) {
+                    NotificationChannel ch = new NotificationChannel(
+                            NOTIF_CHANNEL_ID,
+                            "Atualizações Craft",
+                            NotificationManager.IMPORTANCE_DEFAULT
+                    );
+                    nm.createNotificationChannel(ch);
+                }
+                Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
+                        ? new Notification.Builder(this, NOTIF_CHANNEL_ID)
+                        : new Notification.Builder(this);
+                b.setContentTitle(title)
+                        .setContentText(body)
+                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                        .setAutoCancel(true);
+                nm.notify(notifIdSeq.incrementAndGet(), b.build());
+            } catch (Throwable t) {
+                Log.w(TAG, "showNotification skipped", t);
+            }
+        });
+    }
+
+    public void openSharedFontsPicker() {
+        runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try {
+                startActivityForResult(intent, REQ_SHARED_FONTS);
+            } catch (Throwable t) {
+                Log.w(TAG, "openSharedFontsPicker failed", t);
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SHARED_FONTS && resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+            Uri treeUri = data.getData();
+            int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+            try {
+                getContentResolver().takePersistableUriPermission(treeUri, flags);
+            } catch (Throwable ignored) {
+                try {
+                    getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Throwable ignored2) {
+                }
+            }
+            SharedPreferences prefs = getSharedPreferences(PREFS_SHARED_FONTS, MODE_PRIVATE);
+            prefs.edit().putString("tree_uri", treeUri.toString()).apply();
+            Toast.makeText(this, "Pasta Compartilhada de Fontes vinculada!", Toast.LENGTH_SHORT).show();
+            syncFontsToSharedFolder();
+        }
+    }
+
+    public void syncFontsToSharedFolder() {
+        String saved = getSharedPreferences(PREFS_SHARED_FONTS, MODE_PRIVATE).getString("tree_uri", null);
+        if (saved == null || saved.isEmpty()) {
+            return;
+        }
+        if (!syncingFonts.compareAndSet(false, true)) {
+            return;
+        }
+        final Uri treeUri = Uri.parse(saved);
+        downloadExecutor.execute(() -> {
+            try {
+                List<File> localFonts = new ArrayList<>();
+                collectFontFiles(new File(getFilesDir(), ".local/share/artcraft/fonts"), 0, localFonts);
+                collectFontFiles(new File(getFilesDir(), ".local/share/fonts"), 0, localFonts);
+                if (localFonts.isEmpty()) {
+                    return;
+                }
+                ContentResolver cr = getContentResolver();
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                Uri rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId);
+                Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId);
+                Set<String> existing = new HashSet<>();
+                String[] proj = new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME};
+                try (Cursor c = cr.query(childrenUri, proj, null, null, null)) {
+                    if (c != null) {
+                        while (c.moveToNext()) {
+                            String name = c.getString(0);
+                            if (name != null) {
+                                existing.add(name);
+                            }
+                        }
+                    }
+                }
+                for (File f : localFonts) {
+                    String safeName = f.getName().replaceAll("[^a-zA-Z0-9._-]", "_");
+                    if (existing.contains(safeName) || existing.contains(f.getName())) {
+                        continue;
+                    }
+                    Uri created = DocumentsContract.createDocument(cr, rootDocUri, "application/octet-stream", safeName);
+                    if (created == null) {
+                        continue;
+                    }
+                    try (InputStream in = new FileInputStream(f);
+                         OutputStream out = cr.openOutputStream(created)) {
+                        if (out != null) {
+                            byte[] buf = new byte[16 * 1024];
+                            int n;
+                            while ((n = in.read(buf)) > 0) {
+                                out.write(buf, 0, n);
+                            }
+                            existing.add(safeName);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "syncFontsToSharedFolder failed", t);
+            } finally {
+                syncingFonts.set(false);
+            }
+        });
+    }
+
+    private static void collectFontFiles(File dir, int depth, List<File> out) {
+        if (depth > 4 || dir == null || !dir.isDirectory()) {
+            return;
+        }
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File f : files) {
+            if (f.isDirectory()) {
+                collectFontFiles(f, depth + 1, out);
+            } else if (f.isFile()) {
+                String low = f.getName().toLowerCase(Locale.ROOT);
+                if (low.endsWith(".ttf") || low.endsWith(".otf") || low.endsWith(".ttc")
+                        || low.endsWith(".otc") || low.endsWith(".woff2")) {
+                    out.add(f);
+                }
             }
         }
     }
@@ -317,7 +573,7 @@ public class CraftLauncherActivity extends NativeActivity {
             File apkFile = new File(apkDir, safeName);
             HttpURLConnection conn = null;
             try {
-                conn = openFollowingRedirects(urlStr, "application/octet-stream");
+                conn = openFollowingRedirects(urlStr, "application/octet-stream", null);
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
                     nativeOnJobFinished(appId, false, "Falha ao baixar APK (HTTP " + code + ").");
@@ -339,7 +595,7 @@ public class CraftLauncherActivity extends NativeActivity {
                         if (cancelled.get()) {
                             //noinspection ResultOfMethodCallIgnored
                             apkFile.delete();
-                            nativeOnJobFinished(appId, false, "Download cancelado.");
+                            nativeOnJobFinished(appId, false, "cancelled");
                             return;
                         }
                         out.write(buf, 0, n);
@@ -357,7 +613,7 @@ public class CraftLauncherActivity extends NativeActivity {
                 if (cancelled.get()) {
                     //noinspection ResultOfMethodCallIgnored
                     apkFile.delete();
-                    nativeOnJobFinished(appId, false, "Download cancelado.");
+                    nativeOnJobFinished(appId, false, "cancelled");
                     return;
                 }
 
@@ -575,7 +831,7 @@ public class CraftLauncherActivity extends NativeActivity {
         });
     }
 
-    private static HttpURLConnection openFollowingRedirects(String urlStr, String accept) throws IOException {
+    private static HttpURLConnection openFollowingRedirects(String urlStr, String accept, String etag) throws IOException {
         String current = urlStr;
         for (int i = 0; i < MAX_REDIRECTS; i++) {
             URL url = new URL(current);
@@ -587,6 +843,9 @@ public class CraftLauncherActivity extends NativeActivity {
             conn.setRequestProperty("User-Agent", "CraftLauncher-Android");
             if (accept != null) {
                 conn.setRequestProperty("Accept", accept);
+            }
+            if (etag != null && !etag.isEmpty() && i == 0) {
+                conn.setRequestProperty("If-None-Match", etag);
             }
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_PERM

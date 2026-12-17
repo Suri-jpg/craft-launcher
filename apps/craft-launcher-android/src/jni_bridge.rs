@@ -11,7 +11,7 @@ use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use winit::platform::android::activity::AndroidApp;
 
-use crate::backend::InstalledPkg;
+use crate::backend::{HttpCached, InstalledPkg};
 use crate::shell;
 
 struct ActivityHandle {
@@ -30,6 +30,27 @@ fn with_activity<R>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<R, S
     let handle = guard.as_ref().ok_or_else(|| "CraftLauncherActivity not registered".to_string())?;
     let mut env = handle.vm.attach_current_thread().map_err(|e| e.to_string())?;
     f(&mut env, handle.activity.as_obj())
+}
+
+fn call_string_noarg(method: &str) -> Option<String> {
+    with_activity(|env, act| {
+        let val = env.call_method(act, method, "()Ljava/lang/String;", &[]).map_err(|e| e.to_string())?.l().map_err(|e| e.to_string())?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let s: String = env.get_string(&JString::from(val)).map_err(|e| e.to_string())?.into();
+        Ok(Some(s))
+    })
+    .ok()
+    .flatten()
+}
+
+pub fn get_files_dir() -> Option<String> {
+    call_string_noarg("getFilesDirPath")
+}
+
+pub fn get_device_locale() -> Option<String> {
+    call_string_noarg("getDeviceLocale")
 }
 
 pub fn query_installed(package_name: &str) -> Option<InstalledPkg> {
@@ -59,23 +80,38 @@ pub fn self_version() -> Option<InstalledPkg> {
     query_installed("ai.storyteller.craftlauncher.tablet")
 }
 
-pub fn http_get(url: &str) -> Result<String, String> {
+pub fn http_get_cached(url: &str, etag: Option<&str>) -> Result<HttpCached, String> {
     with_activity(|env, act| {
         let u = env.new_string(url).map_err(|e| e.to_string())?;
-        let obj = JObject::from(u);
+        let e = env.new_string(etag.unwrap_or("")).map_err(|e| e.to_string())?;
+        let (uo, eo) = (JObject::from(u), JObject::from(e));
         let val = env
-            .call_method(act, "httpGetString", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&obj)])
-            .map_err(|e| e.to_string())?
+            .call_method(
+                act,
+                "httpGetCached",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&uo), JValue::Object(&eo)],
+            )
+            .map_err(|err| err.to_string())?
             .l()
-            .map_err(|e| e.to_string())?;
+            .map_err(|err| err.to_string())?;
         if val.is_null() {
             return Err("Falha de rede ao consultar GitHub.".into());
         }
-        let s: String = env.get_string(&JString::from(val)).map_err(|e| e.to_string())?.into();
+        let s: String = env.get_string(&JString::from(val)).map_err(|err| err.to_string())?.into();
         if let Some(err) = s.strip_prefix("ERR:") {
             return Err(err.to_string());
         }
-        Ok(s)
+        if s == "304" {
+            return Ok(HttpCached::NotModified);
+        }
+        if let Some(rest) = s.strip_prefix("200|")
+            && let Some((resp_etag, body)) = rest.split_once('\n')
+        {
+            let tag = (!resp_etag.trim().is_empty()).then(|| resp_etag.trim().to_string());
+            return Ok(HttpCached::Ok { etag: tag, body: body.to_string() });
+        }
+        Ok(HttpCached::Ok { etag: None, body: s })
     })
 }
 
@@ -126,6 +162,48 @@ pub fn uninstall_package(package_name: &str) -> Result<(), String> {
         env.call_method(act, "uninstallPackage", "(Ljava/lang/String;)V", &[JValue::Object(&po)]).map_err(|e| e.to_string())?;
         Ok(())
     })
+}
+
+pub fn storage_info() -> Option<(String, u64, u64, u64)> {
+    let raw = call_string_noarg("getStorageInfo")?;
+    let mut parts = raw.splitn(4, '|');
+    let folder = parts.next()?.to_string();
+    let cache = parts.next()?.parse::<u64>().ok()?;
+    let free = parts.next()?.parse::<u64>().ok()?;
+    let total = parts.next()?.parse::<u64>().ok()?;
+    Some((folder, cache, free, total))
+}
+
+pub fn clear_download_cache() -> Result<(), String> {
+    with_activity(|env, act| {
+        env.call_method(act, "clearDownloadCache", "()V", &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+pub fn show_notification(title: &str, body: &str) {
+    let _ = with_activity(|env, act| {
+        let t = env.new_string(title).map_err(|e| e.to_string())?;
+        let b = env.new_string(body).map_err(|e| e.to_string())?;
+        let (to, bo) = (JObject::from(t), JObject::from(b));
+        env.call_method(act, "showNotification", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&to), JValue::Object(&bo)])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+pub fn open_shared_fonts_picker() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "openSharedFontsPicker", "()V", &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+pub fn sync_fonts_to_shared_folder() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "syncFontsToSharedFolder", "()V", &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
 }
 
 pub fn set_soft_keyboard_visible(visible: bool) {

@@ -872,6 +872,7 @@ impl LauncherUi {
 
     pub(crate) fn custom_install_folders(&self) -> bool {
         self.caps.manage_apps
+            && !cfg!(target_os = "android")
             && self.platform.is_some_and(|p| {
                 matches!(p.os, artcraft_launcher_core::Os::Windows | artcraft_launcher_core::Os::MacOs | artcraft_launcher_core::Os::Linux)
             })

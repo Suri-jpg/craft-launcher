@@ -27,6 +27,7 @@ artcraft-launcher-ui-egui = { workspace = true }
 egui = { workspace = true }
 egui_extras = { workspace = true }
 serde_json = { workspace = true }
+jiff = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]

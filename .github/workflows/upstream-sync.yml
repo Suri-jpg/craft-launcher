@@ -1,0 +1,181 @@
+name: Safe Upstream Sync (Verified APK)
+
+on:
+  schedule:
+    - cron: "33 17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: storytold/craft-launcher
+  UPSTREAM_BRANCH: main
+  BASE_BRANCH: android-tablet
+  ANDROID_CRATE: craft-launcher-android
+  APK_RAW: dist/android/craftlauncher-android-tablet-arm64.apk
+  APP_NAME: CraftLauncher
+
+jobs:
+  sync-and-verify:
+    name: Sync upstream & verify Android APK before merging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout android-tablet
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+
+      - name: Fetch upstream and attempt isolated merge
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}" --depth=100
+
+          UP_COUNT="$(git rev-list --count "HEAD..refs/remotes/upstream/${UPSTREAM_BRANCH}")"
+          echo "up_count=${UP_COUNT}" >> "$GITHUB_OUTPUT"
+          if [[ "$UP_COUNT" -eq 0 ]]; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "Nenhuma atualização nova em ${UPSTREAM_REPO}."
+            exit 0
+          fi
+
+          git checkout -b "sync-candidate-${GITHUB_RUN_ID}"
+          if ! git merge --no-edit "refs/remotes/upstream/${UPSTREAM_BRANCH}"; then
+            for wf in .github/workflows/*.yml; do
+              if [[ "$wf" != ".github/workflows/android-apk.yml" && "$wf" != ".github/workflows/upstream-sync.yml" ]]; then
+                git rm -f "$wf" >/dev/null 2>&1 || true
+              fi
+            done
+            if git diff --name-only --diff-filter=U | grep -q .; then
+              echo "::warning::Conflitos detectados ao mesclar ${UPSTREAM_REPO}:${UPSTREAM_BRANCH}. A branch ${BASE_BRANCH} não foi alterada."
+              git merge --abort || true
+              exit 1
+            fi
+            git commit --no-edit
+          fi
+
+          echo "has_updates=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install host Linux build headers for workspace checks
+        if: steps.merge.outputs.has_updates == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev \
+            libasound2-dev zip unzip
+
+      - name: Install Rust 1.95.0 toolchain & aarch64-linux-android target
+        if: steps.merge.outputs.has_updates == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          targets: aarch64-linux-android
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        if: steps.merge.outputs.has_updates == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        if: steps.merge.outputs.has_updates == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Ensure Android SDK platform 35, build-tools 35.0.0, and NDK
+        if: steps.merge.outputs.has_updates == 'true'
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK" -name sdkmanager -type f | head -n 1)"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Verify Clippy & unit tests on merged branch
+        if: steps.merge.outputs.has_updates == 'true'
+        run: |
+          cargo clippy --no-deps -p "${ANDROID_CRATE}" --lib -- -D warnings
+          cargo check -p artcraft-launcher-ui-egui --lib
+          cargo ndk -t arm64-v8a --platform 26 clippy --no-deps -p "${ANDROID_CRATE}" --lib -- -D warnings
+          cargo test -p "${ANDROID_CRATE}" --lib
+
+      - name: Build, align, sign, and verify ARM64 Tablet APK
+        if: steps.merge.outputs.has_updates == 'true'
+        env:
+          ANDROID_SIGNING_KEYSTORE_B64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_B64 }}
+        run: |
+          chmod +x packaging/android/build-apk.sh
+          LAST_MINOR="$(git tag -l 'v1.*' | sed 's/^v1\.//' | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+          BASE_MINOR="${LAST_MINOR:-1}"
+          LAST_PATCH="$(git tag -l "v1.${BASE_MINOR}.*" | sed "s/^v1\.${BASE_MINOR}\.//" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+          NEXT_PATCH=$(( ${LAST_PATCH:-0} + 1 ))
+          export ANDROID_VERSION_CODE=$(( 10000 + BASE_MINOR * 100 + NEXT_PATCH ))
+          export ANDROID_VERSION_NAME="1.${BASE_MINOR}.${NEXT_PATCH}"
+          bash packaging/android/build-apk.sh
+          test -s "${APK_RAW}"
+
+      - name: Promote verified merge to android-tablet & prepare Release
+        if: steps.merge.outputs.has_updates == 'true'
+        id: promote
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet Cargo.lock; then
+            git add Cargo.lock
+            git commit --amend --no-edit
+          fi
+
+          OLD_BASE="$(git rev-parse "origin/${BASE_BRANCH}")"
+          git push origin "HEAD:${BASE_BRANCH}"
+
+          LAST_MINOR="$(git tag -l 'v1.*' | sed 's/^v1\.//' | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+          BASE_MINOR="${LAST_MINOR:-1}"
+          LAST_PATCH="$(git tag -l "v1.${BASE_MINOR}.*" | sed "s/^v1\.${BASE_MINOR}\.//" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+          NEXT_PATCH=$(( ${LAST_PATCH:-0} + 1 ))
+          TAG_NAME="v1.${BASE_MINOR}.${NEXT_PATCH}"
+          APK_FILE="${APP_NAME}-${TAG_NAME}.apk"
+
+          cp "${APK_RAW}" "dist/android/${APK_FILE}"
+          {
+            echo "## Novidades desta atualização (${APP_NAME} ${TAG_NAME})"
+            echo ""
+            echo "- Sincronizado com **${{ steps.merge.outputs.up_count }}** novas atualizações de \`${UPSTREAM_REPO}\` após verificação completa do APK Android."
+            echo ""
+            echo "### Principais mudanças incorporadas:"
+            git log --no-merges -n 15 --pretty=format:"- %s" "${OLD_BASE}..refs/remotes/upstream/${UPSTREAM_BRANCH}" || true
+            echo ""
+            echo ""
+            echo "---"
+            echo "Instale o arquivo **${APK_FILE}** diretamente no seu tablet Android."
+          } > RELEASE_NOTES.md
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=dist/android/${APK_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Create verified GitHub Release
+        if: steps.merge.outputs.has_updates == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.promote.outputs.tag_name }}
+          name: ${{ env.APP_NAME }} ${{ steps.promote.outputs.tag_name }}
+          target_commitish: ${{ env.BASE_BRANCH }}
+          body_path: RELEASE_NOTES.md
+          files: ${{ steps.promote.outputs.apk_path }}
+          prerelease: true
