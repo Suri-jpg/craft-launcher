@@ -116,6 +116,19 @@ pub struct Settings {
     pub view: ViewMode,
     pub icon_size: IconSize,
     pub compact_density: bool,
+    /// The gaps between buttons, cells and blocks, in percent of the density's own
+    /// (`density::SPACING`). The launcher's own: suite themes carry no spacing yet.
+    pub spacing_pct: u16,
+    /// The shape of the cards of the Apps and Nightly grids (`card_style::SHAPE`): 0 their own
+    /// shape, 50 square, 100 their own shape turned on its side.
+    pub card_shape_pct: u16,
+    /// The gap between those cards, in percent of the grid's own gap (`card_style::GAP`). At 0
+    /// the cards share their edges.
+    pub card_gap_pct: u16,
+    /// A card under the pointer takes its app's colour.
+    pub card_colour_hover: bool,
+    /// Cards show only the icon, the name and the buttons (`CardStyle::minimal`).
+    pub card_minimal: bool,
     /// How the ArtCraft logo is drawn in the header.
     pub logo: crate::brand::LogoStyle,
     pub text_scale_pct: Option<u16>,
@@ -126,8 +139,21 @@ pub struct Settings {
     pub sort: SortKey,
     pub sort_descending: bool,
     pub theme: ThemeChoice,
+    /// A Use in all apps choice sent to the suite and not answered yet: the theme's id. Kept so a
+    /// launcher that quits before the answer follows the suite at its next start, if the suite
+    /// took the choice.
+    pub suite_handoff: Option<String>,
     /// Where the colours come from: the suite theme (ThemeCraft), or one of the launcher's own.
     pub theme_source: crate::theme_suite::ThemeSource,
+    /// The library theme the launcher shows on its own (`ThemeSource::Mine`): one saved from the
+    /// Theme page's editor with Use in launcher. Its id in the suite library.
+    pub own_theme: Option<String>,
+    /// The card layout and logo of each theme that does not have its theme's built-in ones, by
+    /// theme (`theme_layout`). The four settings above hold those of the theme that is showing.
+    pub theme_layouts: BTreeMap<String, crate::theme_layout::ThemeLayout>,
+    /// The theme the card layout and logo above belong to. `None` in settings saved before
+    /// themes carried them.
+    pub layout_theme: Option<String>,
     /// Interface language: `auto` (follow the system) or a language code from the registry
     /// (`en`, `ru`, `zh-CN`, `de`, `fr`, `pt-BR`, `pl`).
     pub language: String,
@@ -375,6 +401,11 @@ impl Default for Settings {
             view: ViewMode::Grid,
             icon_size: IconSize::Medium,
             compact_density: false,
+            spacing_pct: 100,
+            card_shape_pct: 0,
+            card_gap_pct: 100,
+            card_colour_hover: false,
+            card_minimal: false,
             logo: crate::brand::LogoStyle::AccentA,
             text_scale_pct: None,
             update_app_shortcuts: false,
@@ -382,9 +413,13 @@ impl Default for Settings {
             sort: SortKey::Suite,
             sort_descending: false,
             theme: ThemeChoice::System,
+            suite_handoff: None,
             theme_source: crate::theme_suite::ThemeSource::Suite,
+            own_theme: None,
+            theme_layouts: BTreeMap::new(),
+            layout_theme: None,
             language: "auto".to_string(),
-            close_to_tray: true,
+            close_to_tray: false,
             show_on_current_desktop: true,
             hide_from_dock_when_hidden: false,
             check_every: CheckEvery::Hour,

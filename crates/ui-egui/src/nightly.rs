@@ -1071,11 +1071,11 @@ impl LauncherUi {
             // rectangles come from the shared card geometry, so the two pages' cards line up
             // (Jeremy, 05/12: Apps is the standard).
             let width = ui.available_width();
-            let layout = crate::catalog_layout::CatalogLayout::new(ui.ctx().content_rect().width(), self.settings.icon_size);
+            let layout = crate::catalog_layout::CatalogLayout::new(ui.ctx().content_rect().width(), self.settings.icon_size).for_cards(ui.ctx());
             let (columns, card_width) = layout.columns(width);
             let mut rows = visible.chunks(columns).peekable();
             while let Some(row) = rows.next() {
-                let height = crate::card_parts::card_row_height(ui, self.settings.icon_size);
+                let height = crate::card_parts::card_row_height(ui, self.settings.icon_size, card_width);
                 let (area, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
                 for (column, entry) in row.iter().enumerate() {
                     let min = area.min + egui::vec2(column as f32 * (card_width + layout.gap), 0.0);
@@ -1087,7 +1087,7 @@ impl LauncherUi {
                     self.nightly_card(&mut card, entry, enabled, now, layout.icon, false);
                 }
                 if rows.peek().is_some() {
-                    ui.add_space((crate::card_parts::CARD_ROW_GAP - ui.spacing().item_spacing.y).max(0.0));
+                    ui.add_space(crate::card_parts::card_row_space(ui));
                 }
             }
             ui.add_space(24.0);
@@ -1277,26 +1277,36 @@ impl LauncherUi {
         let tokens = &Tokens::get(ui.ctx());
         let rect = ui.max_rect();
         ui.allocate_rect(rect, egui::Sense::hover());
-        let geometry = CardGeometry::new(rect, icon_size, true);
+        let own_h = crate::card_parts::card_own_height(ui, self.settings.icon_size);
+        let geometry = CardGeometry::shaped(rect, icon_size, true, own_h);
         // The same surface as an Apps card: its edge lights on hover.
-        crate::card_parts::surface(ui, rect, crate::card_parts::hover(ui, rect, ("nightly-card-hover", entry.app.id)), false);
+        let lit = crate::card_parts::hover(ui, rect, ("nightly-card-hover", entry.app.id));
+        crate::card_parts::surface(ui, rect, lit, false);
+        // As on an Apps card: Color on hover puts the app's colour over the surface.
+        let style = crate::card_style::CardStyle::get(ui.ctx());
+        style.paint_hover(ui, rect, tokens.app_ink(entry.app), lit);
         // The same drag mark as an Apps card (`card_order`).
         self.order_mark(ui, crate::card_order::card_mark_zone(rect), entry.app.id, entry.app.name);
         let part = |ui: &mut Ui, salt: &'static str, rect: egui::Rect, layout: Layout| {
             ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(layout))
         };
-        let mut icon = part(ui, "icon", geometry.icon, Layout::top_down(Align::Min));
-        crate::icons::nightly_icon(&mut icon, entry.app.id, entry.app.name, icon_size);
+        let mut icon = part(ui, "icon", style.icon(geometry.icon, lit), Layout::top_down(Align::Min));
+        crate::icons::nightly_icon(&mut icon, entry.app.id, entry.app.name, geometry.icon.width());
 
         let installed = footer.installed;
-        let mut identity = part(ui, "identity", geometry.info, Layout::top_down(Align::Min));
+        // A minimal card has its name centred on the icon (`CardGeometry::identity`).
+        let (info, layout) = geometry.identity(style.minimal);
+        // The header's row is as tall as its text, or as the icon when the name is centred on it: a
+        // row centres its parts in its own height, and a part of no height would hang under the centre.
+        let row_h = if layout.is_horizontal() { info.height() } else { 0.0 };
+        let mut identity = part(ui, "identity", info, layout);
         identity.spacing_mut().item_spacing.y = 8.0;
-        identity.spacing_mut().interact_size.y = 0.0;
+        identity.spacing_mut().interact_size.y = row_h;
         // One line always: a header that wrapped pushed the publisher's line down into the
         // action row. The name is cut short to leave the badge its width.
         identity.horizontal(|ui| {
             let badge = if nightly_only { crate::widgets::badge_width(ui, tl!("Nightly only")) + ui.spacing().item_spacing.x } else { 0.0 };
-            let name = egui::vec2((ui.available_width() - badge).max(0.0), 0.0);
+            let name = egui::vec2((ui.available_width() - badge).max(0.0), row_h);
             ui.allocate_ui_with_layout(name, Layout::left_to_right(Align::Center), |ui| {
                 let text = crate::widgets::wordmark_text(ui, entry.app, geometry.name_size(), true);
                 ui.add(egui::Label::new(text).selectable(false).truncate());
@@ -1305,19 +1315,21 @@ impl LauncherUi {
                 crate::widgets::badge(ui, tl!("Nightly only"), tokens.accent_ink);
             }
         });
-        let tagline = crate::i18n::tr_ctx(crate::i18n::current(), entry.app.id, entry.app.tagline);
-        // As on an Apps card: one line of description, and the publisher's line at one place on
-        // every card, so every card has the same height and spacing (`card_row_height`).
-        crate::card_parts::blurb(&mut identity, tagline, tokens.muted, 1);
-        let byline = egui::Label::new(crate::card_parts::byline(entry.app.publisher, tokens)).selectable(false).truncate();
-        let mut meta = part(ui, "meta", geometry.meta(identity.min_rect().bottom()), Layout::left_to_right(Align::Center));
-        meta.spacing_mut().interact_size.y = 0.0;
-        meta.add(byline);
-        if !footer.meta.is_empty() {
-            meta.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let width = build_line_width(ui, footer, tokens).min(ui.available_width());
-                build_line(ui, footer, tokens, egui::vec2(width, 18.0), Some(tokens.app_ink(entry.app)));
-            });
+        // As on an Apps card: the same lines of description, and the publisher's line at one place
+        // on every card, so every card has the same height and spacing (`card_row_height`).
+        // A minimal card (`CardStyle::minimal`) stops at the name, as on Apps.
+        if !style.minimal {
+            crate::card_parts::description(&mut identity, entry.app, tokens.muted, geometry.blurb_rows());
+            let byline = egui::Label::new(crate::card_parts::byline(entry.app.publisher, tokens)).selectable(false).truncate();
+            let mut meta = part(ui, "meta", geometry.meta(identity.min_rect().bottom()), Layout::left_to_right(Align::Center));
+            meta.spacing_mut().interact_size.y = 0.0;
+            meta.add(byline);
+            if !footer.meta.is_empty() {
+                meta.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let width = build_line_width(ui, footer, tokens).min(ui.available_width());
+                    build_line(ui, footer, tokens, egui::vec2(width, 18.0), Some(tokens.app_ink(entry.app)));
+                });
+            }
         }
 
         // The "…" button, where an Apps card has it; as there, not while a job runs.
@@ -3730,6 +3742,26 @@ mod polish_tests {
             let (Some(byline), Some(button)) = (below(&bylines), below(&buttons)) else { panic!("a card has a publisher line and a button") };
             assert!(byline.bottom() <= button.top() + 0.5, "publisher line {byline:?} is above the buttons {button:?}");
         }
+    }
+
+    /// A Compact card (`CardStyle::minimal`) has its name centred on the icon beside it, as on Apps.
+    #[test]
+    fn a_compact_nightly_cards_name_is_centred_on_its_icon() {
+        let mut harness = page(1180.0, ThemeChoice::Dark, current(), Rc::default());
+        // How far the name's centre is under the centre of the icon it is beside.
+        let offset = |harness: &Harness<'static, Option<LauncherUi>>| {
+            let icon = harness.get_by_label_contains("PhotoCraft · Developer Build icon").rect();
+            let beside =
+                |name: &egui::Rect| name.left() >= icon.right() && name.left() < icon.right() + 40.0 && name.y_range().intersects(icon.y_range());
+            let name = harness.query_all_by_label("PhotoCraft").map(|name| name.rect()).find(beside).expect("the name beside the icon");
+            name.center().y - icon.center().y
+        };
+        let full = offset(&harness);
+        assert!(full < -4.0, "with a description the name is above the icon's centre: {full}");
+        harness.state_mut().as_mut().unwrap().settings.card_minimal = true;
+        harness.run_steps(5);
+        let compact = offset(&harness);
+        assert!(compact.abs() <= 1.5, "the name is centred on the icon: {compact}");
     }
 
     /// Update all, joined to refresh as on Apps, starts one install per installed copy with a

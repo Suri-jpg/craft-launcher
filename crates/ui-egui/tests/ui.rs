@@ -1668,8 +1668,11 @@ fn a_narrow_settings_row_keeps_its_control_clear_of_its_label() {
         .expect("the install-format chooser is on screen")
         .rect();
     assert!(!label.intersects(combo), "the label {label:?} overlaps its combo box {combo:?}");
+    // On one row the name and its help line are centred on the control, so the control's height
+    // spans the name; stacked, the control is under them.
+    let one_row = combo.top() <= label.center().y && combo.bottom() >= label.center().y;
     assert!(
-        (label.center().y - combo.center().y).abs() < 2.0 && combo.left() >= label.right() + 4.0 || combo.top() >= label.bottom() + 4.0,
+        one_row && combo.left() >= label.right() + 4.0 || combo.top() >= label.bottom() + 4.0,
         "the label {label:?} and its combo box {combo:?} must keep a clear gap, on one row or stacked"
     );
 }
@@ -7705,12 +7708,10 @@ fn feature_flags_default_off_hide_their_pages_on_stable() {
     assert!(h.query_by_label("Extensions").is_none(), "Settings -> Extensions must stay hidden when flag is off");
     assert!(h.query_by_label("API & Local Models").is_none(), "Settings -> API & Local Models must stay hidden when flag is off");
 
-    // Appearance offers the Theme picker (Match suite, ArtCraft, Legacy) without the flag, and hides
-    // the ThemeCraft "Open Extensions" button.
+    // Appearance offers the Theme picker (Match suite, ArtCraft, Legacy) without the flag.
     h.get_by_label("Appearance").click();
     h.run_steps(4);
     assert!(h.query_by_role_and_label(egui::accesskit::Role::ComboBox, "Theme").is_some(), "the Theme picker needs no flag");
-    assert!(h.query_by_label("Open Extensions").is_none(), "Appearance ThemeCraft CTA stays hidden when Extensions flag is off");
 }
 
 #[test]
@@ -7774,12 +7775,6 @@ fn feature_flags_enable_extensions_ai_connections_and_themecraft_sync() {
     h.get_by_label("Add a community app");
     h.get_by_label("Open Extensions");
 
-    // Open Settings from Nightly: the Appearance CTA must return to Stable Extensions.
-    h.state_mut().as_mut().unwrap().settings.nightly_enabled = true;
-    h.run_steps(4);
-    h.get_by_label("Nightly").click();
-    h.run_steps(4);
-    h.get_by_label("Nightly settings"); // The Nightly page has no title; its toolbar marks it.
     // Wide Settings shows API & Local Models, Extensions, and the Theme dropdown in Appearance. MCP
     // connections has its own flag (`AI-MCP`), which the backend reports with the agents state.
     h.get_by_label("Settings").click();
@@ -7794,10 +7789,6 @@ fn feature_flags_enable_extensions_ai_connections_and_themecraft_sync() {
     h.get_by_label("Appearance").click();
     h.run_steps(4);
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Theme");
-    h.get_by_label("Open Extensions").click();
-    h.run_steps(4);
-    assert_eq!(h.state().as_ref().unwrap().page(), artcraft_launcher_ui_egui::Page::Extensions);
-    assert!(h.query_by_label("Nightly settings").is_none(), "the Nightly page must no longer be active");
 }
 
 #[test]
@@ -8741,6 +8732,108 @@ fn appearance_opens_its_pages_under_it_in_the_settings_menu() {
     assert!(settings_menu_tile(&h, "Storage").is_some_and(|tile| tile.is_focused()), "Storage keeps the focus");
 }
 
+/// The Theme page's editor works on a draft: a colour typed into a hex field restyles the window
+/// at once as unsaved changes, the Theme setting stays as it was, and Discard brings the shown
+/// theme back. The save buttons show once there is an edit.
+#[test]
+fn a_colour_typed_in_the_theme_editor_shows_until_discarded() {
+    use egui::accesskit::Role;
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 1100.0));
+    h.run_steps(4);
+    open_settings_category(&mut h, "Appearance");
+    let accent = |h: &Harness<'_, Option<LauncherUi>>| artcraft_launcher_ui_egui::theme::Tokens::get(&h.ctx).accent;
+    let off = |h: &Harness<'_, Option<LauncherUi>>, label: &str| h.get_by_role_and_label(Role::Button, label).accesskit_node().is_disabled();
+    let (before, source) = (accent(&h), h.state().as_ref().unwrap().settings.theme_source);
+    let shown = |h: &Harness<'_, Option<LauncherUi>>, label: &str| h.query_by_role_and_label(Role::Button, label).is_some();
+    assert!(!shown(&h, "Use in launcher") && !shown(&h, "Use in all apps"), "nothing to save before an edit");
+    h.get_by_role_and_label(Role::TextInput, "Accent").scroll_to_me();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::TextInput, "Accent").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_role_and_label(Role::TextInput, "Accent").type_text("#2a9d4b");
+    h.run_steps(4);
+    assert_ne!(accent(&h), before, "the typed accent shows at once");
+    h.get_by_label("Unsaved changes");
+    assert!(!off(&h, "Use in launcher") && !off(&h, "Use in all apps"), "an edit can be saved");
+    // The draft shows in place of any theme picked, so the picker waits for it and says why.
+    let picker_off = |h: &Harness<'_, Option<LauncherUi>>| h.get_by_role_and_label(Role::ComboBox, "Theme").accesskit_node().is_disabled();
+    assert!(picker_off(&h), "the Theme picker must not seem to work while a draft hides its choice");
+    h.get_by_label("Save or discard your theme changes below to pick another theme.");
+    assert_eq!(h.state().as_ref().unwrap().settings.theme_source, source, "a draft changes no setting");
+    // The first edit adds the Name row above the colours; the field keeps the keyboard.
+    let first = accent(&h);
+    h.key_press(egui::Key::Backspace);
+    h.key_press(egui::Key::Backspace);
+    h.get_by_role_and_label(Role::TextInput, "Accent").type_text("ff");
+    h.run_steps(4);
+    assert_ne!(accent(&h), first, "a second colour typed in the same field shows too");
+    // A name of two words: the space typed before the second word stays.
+    h.get_by_role_and_label(Role::TextInput, "Name").scroll_to_me();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::TextInput, "Name").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    for typed in ["Moss ", "green"] {
+        h.get_by_role_and_label(Role::TextInput, "Name").type_text(typed);
+        h.run_steps(2);
+    }
+    assert!(h.query_all_by_label("Moss green").next().is_some(), "the theme did not take the name as typed");
+    h.get_by_role_and_label(Role::Button, "Discard").scroll_to_me();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Discard").click();
+    h.run_steps(4);
+    assert_eq!(accent(&h), before, "Discard shows the theme as it was");
+    assert!(h.query_by_label("Unsaved changes").is_none());
+    assert!(!picker_off(&h), "with the draft gone, the Theme picker works again");
+}
+
+/// Every Settings page has the same shell, so the side menu stays where it is from page to page,
+/// on a wide window too. The Theme page once widened the shell for two columns, and the menu
+/// jumped left whenever it opened (a page may scroll, the shell does not widen).
+#[test]
+fn the_settings_menu_stays_put_from_page_to_page() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(2000.0, 1104.0));
+    h.run_steps(4);
+    open_settings_category(&mut h, "Appearance");
+    let menu = |h: &Harness<'_, Option<LauncherUi>>| settings_menu_tile(h, "General").expect("the General tile").rect();
+    let on_theme = menu(&h);
+    for page in ["Layout", "App icons", "Updates", "Advanced"] {
+        settings_menu_tile(&h, page).unwrap_or_else(|| panic!("the {page} tile")).click();
+        h.run_steps(4);
+        let moved = menu(&h);
+        assert!((moved.left() - on_theme.left()).abs() < 0.5, "the menu moved between Theme and {page}: {on_theme:?} {moved:?}");
+    }
+}
+
+/// The Settings side menu is one joined list while corners are square. Rounded corners part its
+/// buttons, so they never touch, and Spacing widens the gap.
+#[test]
+fn rounded_corners_part_the_settings_side_menu_by_the_spacing() {
+    use egui::accesskit::Role;
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1440.0, 1000.0));
+    h.run_steps(4);
+    open_settings_category(&mut h, "Appearance");
+    let gap = |h: &Harness<'_, Option<LauncherUi>>| {
+        let (general, updates) = (h.get_by_role_and_label(Role::Button, "General").rect(), h.get_by_role_and_label(Role::Button, "Updates").rect());
+        updates.top() - general.bottom()
+    };
+    assert!(gap(&h).abs() < 0.5, "square corners keep the joined list: {}", gap(&h));
+    h.get_by_role_and_label(Role::Button, "Rounded").scroll_to_me();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Rounded").click();
+    h.run_steps(4);
+    h.get_by_label("Unsaved changes");
+    let rounded = gap(&h);
+    assert!(rounded >= 1.0, "rounded buttons touch: {rounded}");
+    h.state_mut().as_mut().unwrap().settings.spacing_pct = 200;
+    h.run_steps(4);
+    assert!(gap(&h) > rounded, "Spacing did not widen the menu's gaps: {rounded} to {}", gap(&h));
+}
+
 /// Choosing Compact in Settings > Appearance changes the page it is on at once: the Density
 /// control itself is shorter, and choosing Comfortable gives it its room back.
 #[test]
@@ -8954,4 +9047,197 @@ fn nightly_settings_button_opens_advanced_settings_category() {
 
     // Advanced shows the Developer builds (Nightly) section; Appearance does not.
     h.get_by_label("Turn off Nightly builds");
+}
+
+/// Settings > Appearance > Layout: Card height makes the cards of the Apps grid taller, and a
+/// Card gap of 0 has neighbouring cards share one edge, in a row and from row to row.
+#[test]
+fn card_height_and_gap_reshape_the_apps_grid() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1440.0, 1000.0));
+    h.run_steps(4);
+    // The first card, and how far its nearest neighbours are to the right and below.
+    let grid = |h: &Harness<'_, Option<LauncherUi>>| {
+        // Every card with a details page is a button named "<app> details".
+        let cards: Vec<egui::Rect> = h.query_all_by_label_contains(" details").map(|card| card.rect()).collect();
+        let first = *cards.iter().min_by(|a, b| (a.top(), a.left()).partial_cmp(&(b.top(), b.left())).unwrap()).expect("cards");
+        let nearest = |gaps: Vec<f32>| gaps.into_iter().fold(f32::INFINITY, f32::min);
+        let right = nearest(
+            cards.iter().filter(|c| (c.top() - first.top()).abs() < 1.0 && c.left() > first.left()).map(|c| c.left() - first.right()).collect(),
+        );
+        let below = nearest(
+            cards.iter().filter(|c| (c.left() - first.left()).abs() < 1.0 && c.top() > first.top()).map(|c| c.top() - first.bottom()).collect(),
+        );
+        assert!(right.is_finite() && below.is_finite(), "the grid has a second column and a second row");
+        (first, right, below)
+    };
+    let (card, right, below) = grid(&h);
+    assert!(right > 1.0 && below > 1.0, "cards start apart: {right} {below}");
+    let details = artcraft_launcher_core::details::AppDetails::by_id("photocraft").expect("PhotoCraft details");
+    let about = details.paragraphs().next().expect("PhotoCraft has a paragraph about it");
+    assert!(h.query_by_label(about).is_none(), "a card of the usual height shows its tagline only");
+
+    h.state_mut().as_mut().unwrap().settings.card_gap_pct = 0;
+    h.run_steps(4);
+    let (joined, right, below) = grid(&h);
+    assert!(right <= 0.0 && right > -2.0, "neighbours in a row share an edge: {right}");
+    assert!(below <= 0.0 && below > -2.0, "rows share an edge: {below}");
+    assert!(joined.width() >= card.width(), "the room the gaps took goes to the cards");
+
+    h.state_mut().as_mut().unwrap().settings.card_shape_pct = 25;
+    h.run_steps(4);
+    let (tall, _, below) = grid(&h);
+    assert!(tall.height() > joined.height() * 1.3, "the cards are taller: {} from {}", tall.height(), joined.height());
+    assert!(below <= 0.0 && below > -2.0, "taller rows still share an edge: {below}");
+    // The text follows the card: the room is used for the paragraph about the app, inside the
+    // card, and the details page's headline stays on that page.
+    let text = h.get_by_label(about).rect();
+    let photocraft = h.get_by_label("PhotoCraft details").rect();
+    assert!(photocraft.contains_rect(text), "the paragraph is inside its card: {text:?} in {photocraft:?}");
+    assert!(h.query_by_label(details.headline).is_none(), "a card shows two texts, not three");
+    let icon_before = h.get_by_label("PhotoCraft icon").rect().size();
+
+    // Half way, the cards are square, and stay square when the window changes their width.
+    h.state_mut().as_mut().unwrap().settings.card_shape_pct = 50;
+    let mut widths = Vec::new();
+    for window in [1440.0, 1280.0] {
+        h.set_size(egui::vec2(window, 1000.0));
+        h.run_steps(4);
+        let (square, _, _) = grid(&h);
+        assert!((square.width() - square.height()).abs() <= 1.0, "square at {window}: {square:?}");
+        widths.push(square.width());
+    }
+    assert!((widths[0] - widths[1]).abs() > 1.0, "the two windows give cards of different widths");
+
+    // At the end of the slider the cards are taller than wide, and each keeps its parts inside:
+    // the icon, the text and the button.
+    h.state_mut().as_mut().unwrap().settings.card_shape_pct = 100;
+    h.run_steps(4);
+    let (portrait, _, _) = grid(&h);
+    assert!(portrait.height() > portrait.width() * 1.5, "{portrait:?}");
+    let photocraft = h.get_by_label("PhotoCraft details").rect();
+    let icon = h.get_by_label("PhotoCraft icon").rect();
+    // The icon does not grow to fill the room: it keeps the size Icon size gives it.
+    assert!(photocraft.contains_rect(icon), "the icon is inside its card: {icon:?} in {photocraft:?}");
+    assert!((icon.size() - icon_before).length() < 0.5, "the icon kept its size: {:?} from {icon_before:?}", icon.size());
+    let text = h.get_by_label(about).rect();
+    assert!(photocraft.contains_rect(text) && text.top() >= icon.bottom(), "the text is under the icon: {text:?} under {icon:?}");
+}
+
+/// The Layout page has the card controls, and its switch turns Color on hover on.
+#[test]
+fn the_layout_page_offers_the_card_options() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    open_settings_page(&mut h, "Appearance", "Layout");
+    for label in ["Card height", "Card gap"] {
+        h.get_by_role_and_label(egui::accesskit::Role::Slider, label);
+    }
+    assert!(!h.state().as_ref().unwrap().settings.card_colour_hover);
+    h.get_by_label("Color on hover").scroll_to_me();
+    h.run_steps(4);
+    h.get_by_label("Color on hover").click();
+    h.run_steps(4);
+    assert!(h.state().as_ref().unwrap().settings.card_colour_hover);
+
+    // The live preview's sample card follows: a taller card pushes the parts under it down, and a
+    // wider gap pushes them further.
+    let parts_top = |h: &Harness<'_, Option<LauncherUi>>| h.get_by_label("Primary").rect().top();
+    let usual = parts_top(&h);
+    h.state_mut().as_mut().unwrap().settings.card_shape_pct = 50;
+    h.run_steps(4);
+    let tall = parts_top(&h);
+    assert!(tall > usual, "the sample card grew with Card height: {usual} to {tall}");
+    h.state_mut().as_mut().unwrap().settings.card_gap_pct = 200;
+    h.run_steps(4);
+    assert!(parts_top(&h) > tall, "the second card moved away with Card gap");
+}
+
+/// Compact cards gives minimal cards on Apps: the icon, the name and the buttons stay, the
+/// description and the publisher's line go. Off brings them back.
+#[test]
+fn compact_cards_show_only_icon_name_and_buttons() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 1000.0));
+    h.run_steps(4);
+    let tagline = artcraft_launcher_core::CraftApp::by_id("photocraft").expect("PhotoCraft").tagline;
+    let texts = |h: &Harness<'_, Option<LauncherUi>>| (h.query_all_by_label(tagline).count(), h.query_all_by_label_contains("By ArtCraft").count());
+    let (taglines, bylines) = texts(&h);
+    assert!(taglines > 0 && bylines > 0, "cards show their description and publisher");
+    let buttons = h.query_all_by_role(egui::accesskit::Role::Button).count();
+
+    h.state_mut().as_mut().unwrap().settings.card_minimal = true;
+    h.run_steps(4);
+    assert_eq!(texts(&h), (0, 0), "minimal cards show neither");
+    h.get_by_label("PhotoCraft icon");
+    h.get_by_label("PhotoCraft details");
+    assert_eq!(h.query_all_by_role(egui::accesskit::Role::Button).count(), buttons, "every button is still there");
+
+    h.state_mut().as_mut().unwrap().settings.card_minimal = false;
+    h.run_steps(4);
+    assert_eq!(texts(&h), (taglines, bylines));
+}
+
+/// A Compact card has its name centred on the icon beside it (Nightly's own test is in
+/// `nightly.rs`). A card with its description has the name at the top of the icon, above the
+/// icon's centre.
+#[test]
+fn a_compact_cards_name_is_centred_on_its_icon() {
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 1000.0));
+    h.run_steps(4);
+    // How far the name's centre is under the icon's, for the name that is beside `icon`.
+    let offset = |h: &Harness<'_, Option<LauncherUi>>, icon: &str| {
+        let icon = h.get_by_label(icon).rect();
+        let name = h
+            .query_all_by_label("PhotoCraft")
+            .map(|name| name.rect())
+            .find(|name| name.left() >= icon.right() && name.left() < icon.right() + 40.0 && name.intersects(icon.expand2(egui::vec2(400.0, 0.0))))
+            .expect("the name beside the icon");
+        (name.center().y - icon.center().y, name.height(), icon.height())
+    };
+    let (full, _, _) = offset(&h, "PhotoCraft icon");
+    assert!(full < -4.0, "with a description the name is above the icon's centre: {full}");
+
+    h.state_mut().as_mut().unwrap().settings.card_minimal = true;
+    h.run_steps(4);
+    let (compact, name_h, icon_h) = offset(&h, "PhotoCraft icon");
+    assert!(compact.abs() <= 1.5, "the name is centred on the icon: {compact}");
+    assert!(name_h < icon_h, "the name is its own height, not the icon's: {name_h} in {icon_h}");
+}
+
+/// A theme chosen brings its card layout, and Restore defaults on the Layout page puts the three
+/// card options back to that theme's own.
+#[test]
+fn restore_defaults_puts_the_card_options_back_to_the_themes_own() {
+    use artcraft_launcher_ui_egui::theme_layout::ThemeLayout;
+    use artcraft_launcher_ui_egui::theme_suite::ThemeSource;
+    let (mut h, _) = harness(ViewMode::Grid, egui::Theme::Dark, true);
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run_steps(4);
+    open_settings_page(&mut h, "Appearance", "Layout");
+    let layout = |h: &Harness<'_, Option<LauncherUi>>| ThemeLayout::of(&h.state().as_ref().unwrap().settings);
+    let restore = |h: &mut Harness<'_, Option<LauncherUi>>| {
+        h.get_by_label("Restore defaults · Card layout").scroll_to_me();
+        h.run_steps(4);
+        h.get_by_label("Restore defaults · Card layout").click();
+        h.run_steps(4);
+    };
+    let own = layout(&h);
+    let settings = &mut h.state_mut().as_mut().unwrap().settings;
+    (settings.card_shape_pct, settings.card_gap_pct, settings.card_colour_hover) = (50, 0, true);
+    h.run_steps(4);
+    restore(&mut h);
+    assert_eq!(layout(&h), own);
+
+    // Another theme has other cards, and Restore defaults goes back to those.
+    h.state_mut().as_mut().unwrap().settings.theme_source = ThemeSource::Legacy;
+    h.run_steps(4);
+    let classic = layout(&h);
+    assert_ne!(classic, own, "the theme brought its own card layout");
+    h.state_mut().as_mut().unwrap().settings.card_gap_pct = 150;
+    h.run_steps(4);
+    restore(&mut h);
+    assert_eq!(layout(&h), classic);
 }

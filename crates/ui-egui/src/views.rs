@@ -1336,11 +1336,11 @@ impl LauncherUi {
             return;
         }
         let width = ui.available_width();
-        let layout = crate::catalog_layout::CatalogLayout::new(ui.ctx().content_rect().width(), self.settings.icon_size);
+        let layout = crate::catalog_layout::CatalogLayout::new(ui.ctx().content_rect().width(), self.settings.icon_size).for_cards(ui.ctx());
         let (cols, card_w) = layout.columns(width);
         let mut rows = ids.chunks(cols).peekable();
         while let Some(row) = rows.next() {
-            let height = crate::card_parts::card_row_height(ui, self.settings.icon_size);
+            let height = crate::card_parts::card_row_height(ui, self.settings.icon_size, card_w);
             let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
             for (column, id) in row.iter().enumerate() {
                 let min = area.min + vec2(column as f32 * (card_w + layout.gap), 0.0);
@@ -1360,14 +1360,14 @@ impl LauncherUi {
                 self.community_bridge(ui, Rect::from_min_size(min, vec2(card_w, height)));
             }
             if rows.peek().is_some() {
-                ui.add_space((crate::card_parts::CARD_ROW_GAP - ui.spacing().item_spacing.y).max(0.0));
+                ui.add_space(crate::card_parts::card_row_space(ui));
             }
         }
         if bridge && ids.len().is_multiple_of(cols) {
             if !ids.is_empty() {
                 ui.add_space(8.0);
             }
-            let height = crate::card_parts::card_row_height(ui, self.settings.icon_size);
+            let height = crate::card_parts::card_row_height(ui, self.settings.icon_size, card_w);
             let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
             self.community_bridge(ui, Rect::from_min_size(area.min, vec2(card_w, height)));
         }
@@ -1394,13 +1394,15 @@ impl LauncherUi {
         let Some(entry) = self.entry(id).cloned() else { return };
         let app = entry.app;
         // Shared with the Nightly page's cards, so the two pages' cards keep one layout.
-        let geometry = crate::card_parts::CardGeometry::new(rect, icon_size, true);
+        let own_h = crate::card_parts::card_own_height(ui, self.settings.icon_size);
+        let geometry = crate::card_parts::CardGeometry::shaped(rect, icon_size, true, own_h);
         let content = geometry.content;
         let t = Tokens::get(ui.ctx());
         let status = entry.status(self.platform, self.caps.manage_apps);
         // An app not installed is greyed out: its icon, name and version lose the app's colour.
         // Its Install button keeps its look (Jeremy, 15/12).
-        let in_colour = status.is_installed();
+        let style = crate::card_style::CardStyle::get(ui.ctx());
+        let in_colour = status.is_installed() || style.colours_card(ui, rect);
         let version_ink = if in_colour { t.app_ink(app) } else { t.ink };
         // The whole card takes clicks: a click opens the details where the app has them, and a
         // right-click (or Shift+F10 with the card focused) opens the same menu as the "…" button,
@@ -1428,84 +1430,94 @@ impl LauncherUi {
             widgets::context_menu_popup(&open, !has_details, |ui| self.menu_items(ui, &entry, &status, true, true));
         }
         // The shared card surface: its edge lights on hover and takes the accent on focus.
-        crate::card_parts::surface(ui, rect, crate::card_parts::hover(ui, rect, ("card-hover", id)), focused);
+        let lit = crate::card_parts::hover(ui, rect, ("card-hover", id));
+        crate::card_parts::surface(ui, rect, lit, focused);
+        // Color on hover (Settings > Appearance > Layout): the app's colour over the surface.
+        style.paint_hover(ui, rect, t.app_ink(app), lit);
         // The drag mark on the card's left edge, above the card's own click (Jeremy, 05/12).
         self.order_mark(ui, crate::card_order::card_mark_zone(rect), app.id, app.name);
         // No transfer edge on cards: the card's own progress bar already shows the transfer, and a
         // second bar along the bottom said the same thing twice (Jeremy, 03/12). Table rows keep it.
-        let icon_rect = geometry.icon;
+        let icon_rect = style.icon(geometry.icon, lit);
         if let Some(icon) = crate::icons::app_image(ui.ctx(), id, in_colour) {
-            icon.corner_radius((icon_size * 0.21).round() as u8).paint_at(ui, icon_rect);
+            icon.corner_radius((icon_rect.width() * 0.21).round() as u8).paint_at(ui, icon_rect);
         }
         let icon = ui.interact(icon_rect, ui.scope_id().with(("card-icon", id)), Sense::hover());
         icon.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, fmt(tl!("{name} icon"), &[("name", app.name)])));
 
-        let info = geometry.info;
-        let mut identity =
-            ui.new_child(egui::UiBuilder::new().id_salt(("identity", id)).max_rect(info).layout(egui::Layout::top_down(egui::Align::Min)));
+        // A minimal card has its name centred on the icon (`CardGeometry::identity`).
+        let (info, layout) = geometry.identity(style.minimal);
+        let mut identity = ui.new_child(egui::UiBuilder::new().id_salt(("identity", id)).max_rect(info).layout(layout));
         identity.spacing_mut().item_spacing.y = 8.0;
         identity.spacing_mut().interact_size.y = 0.0;
-        widgets::wordmark_in(&mut identity, app, geometry.name_size(), in_colour);
-        // One line of description and the publisher's line at one place on every card, installed
-        // or not, so every card has the same height and spacing (`card_row_height`).
-        crate::card_parts::blurb(&mut identity, tr_ctx(current(), app.id, app.tagline), t.muted, 1);
-        let byline = crate::card_parts::byline(app.publisher, &t);
-        let meta_rect = geometry.meta(identity.min_rect().bottom());
-        let mut meta = ui.new_child(
-            egui::UiBuilder::new().id_salt(("card-meta", id)).max_rect(meta_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        meta.spacing_mut().interact_size.y = 0.0;
-        meta.add(egui::Label::new(byline).selectable(false).truncate());
-        if entry.installed.is_some() {
-            meta.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if entry.installed_without_stable_release() {
-                    ui.small(tl!("No stable release"));
-                } else if let Some(version) = entry.installed.as_ref().and_then(|copy| copy.version.as_ref()) {
-                    if let Some(newer) = self.out_of_reach(&entry) {
-                        let style = ui.style().clone();
-                        let mut job = egui::text::LayoutJob::default();
-                        RichText::new(version.to_string()).size(12.0).color(version_ink).append_to(
-                            &mut job,
-                            &style,
-                            egui::FontSelection::Default,
-                            egui::Align::Center,
-                        );
-                        RichText::new(format!(" · {}", fmt(tl!("latest {version}"), &[("version", &newer)]))).size(12.0).color(t.muted).append_to(
-                            &mut job,
-                            &style,
-                            egui::FontSelection::Default,
-                            egui::Align::Center,
-                        );
-                        let resp = ui.label(job);
-                        if let Some(tip) = out_of_reach_tip(Some(newer)) {
-                            resp.on_hover_text(tip);
+        if style.minimal {
+            // One line, cut short: a name that ran on would leave the card or cover the "…" button.
+            let name = widgets::wordmark_text(&identity, app, geometry.name_size(), in_colour);
+            identity.add(egui::Label::new(name).selectable(false).truncate());
+        } else {
+            widgets::wordmark_in(&mut identity, app, geometry.name_size(), in_colour);
+        }
+        // The same lines of description and the publisher's line at one place on every card,
+        // installed or not, so every card has the same height and spacing (`card_row_height`).
+        // A minimal card (`CardStyle::minimal`) stops at the name: no description, no publisher's line.
+        if !style.minimal {
+            crate::card_parts::description(&mut identity, app, t.muted, geometry.blurb_rows());
+            let byline = crate::card_parts::byline(app.publisher, &t);
+            let meta_rect = geometry.meta(identity.min_rect().bottom());
+            let mut meta = ui.new_child(
+                egui::UiBuilder::new().id_salt(("card-meta", id)).max_rect(meta_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            meta.spacing_mut().interact_size.y = 0.0;
+            meta.add(egui::Label::new(byline).selectable(false).truncate());
+            if entry.installed.is_some() {
+                meta.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if entry.installed_without_stable_release() {
+                        ui.small(tl!("No stable release"));
+                    } else if let Some(version) = entry.installed.as_ref().and_then(|copy| copy.version.as_ref()) {
+                        if let Some(newer) = self.out_of_reach(&entry) {
+                            let style = ui.style().clone();
+                            let mut job = egui::text::LayoutJob::default();
+                            RichText::new(version.to_string()).size(12.0).color(version_ink).append_to(
+                                &mut job,
+                                &style,
+                                egui::FontSelection::Default,
+                                egui::Align::Center,
+                            );
+                            RichText::new(format!(" · {}", fmt(tl!("latest {version}"), &[("version", &newer)])))
+                                .size(12.0)
+                                .color(t.muted)
+                                .append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::Center);
+                            let resp = ui.label(job);
+                            if let Some(tip) = out_of_reach_tip(Some(newer)) {
+                                resp.on_hover_text(tip);
+                            }
+                        } else {
+                            crate::card_parts::version_note(ui, tl!("Current Version"), &version.to_string(), version_ink, t.muted);
                         }
-                    } else {
-                        crate::card_parts::version_note(ui, tl!("Current Version"), &version.to_string(), version_ink, t.muted);
                     }
-                }
-                self.version_lock(ui, id);
-            });
-        } else if self.pinned_version(id).is_some() {
-            // A version chosen for an app not installed yet: on the right, where an installed
-            // card shows its version.
-            let behind = self.behind_latest(&entry);
-            let version = crate::card_parts::strip_version(&entry, &status, behind.as_deref());
-            meta.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let spans: Vec<_> =
-                    version.iter().map(|(text, highlighted)| (text.as_str(), if *highlighted { version_ink } else { t.muted })).collect();
-                let r = widgets::hud_elided_spans(ui, &spans, (ui.available_width() - 24.0).max(0.0));
-                if let Some(tip) = out_of_reach_tip(self.out_of_reach(&entry)).or_else(|| crate::card_parts::last_updated(&entry)) {
-                    r.on_hover_text(tip);
-                }
-                self.version_lock(ui, id);
-            });
-        } else if let Some(latest) = entry.latest_label() {
-            // Not installed: the version Install would fetch, written like an installed card's
-            // "Current Version" (Jeremy, 05/12). Nothing when no release is known.
-            meta.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                crate::card_parts::version_note(ui, tl!("Available Version"), &latest, version_ink, t.muted);
-            });
+                    self.version_lock(ui, id);
+                });
+            } else if self.pinned_version(id).is_some() {
+                // A version chosen for an app not installed yet: on the right, where an installed
+                // card shows its version.
+                let behind = self.behind_latest(&entry);
+                let version = crate::card_parts::strip_version(&entry, &status, behind.as_deref());
+                meta.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let spans: Vec<_> =
+                        version.iter().map(|(text, highlighted)| (text.as_str(), if *highlighted { version_ink } else { t.muted })).collect();
+                    let r = widgets::hud_elided_spans(ui, &spans, (ui.available_width() - 24.0).max(0.0));
+                    if let Some(tip) = out_of_reach_tip(self.out_of_reach(&entry)).or_else(|| crate::card_parts::last_updated(&entry)) {
+                        r.on_hover_text(tip);
+                    }
+                    self.version_lock(ui, id);
+                });
+            } else if let Some(latest) = entry.latest_label() {
+                // Not installed: the version Install would fetch, written like an installed card's
+                // "Current Version" (Jeremy, 05/12). Nothing when no release is known.
+                meta.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    crate::card_parts::version_note(ui, tl!("Available Version"), &latest, version_ink, t.muted);
+                });
+            }
         }
         let transfer = entry.job.is_some() || entry.paused.is_some();
         if !transfer {
