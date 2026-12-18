@@ -293,7 +293,11 @@ impl eframe::App for AndroidShell {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.hub.take_redetect() {
-            self.ui.check_now();
+            if let Some(st) = self.hub.backend_state.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && let Some(br) = self.hub.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            {
+                AndroidBackend::run_detect_with(st, br);
+            }
             jni_bridge::sync_fonts_to_shared_folder();
         }
         self.ui.logic(ctx, &mut self.host);

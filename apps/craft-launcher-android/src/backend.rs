@@ -145,9 +145,9 @@ impl AndroidBackend {
         }
     }
 
-    fn run_detect(&self) {
-        let bridge = Arc::clone(&self.bridge);
-        let state = Arc::clone(&self.state);
+    pub fn run_detect_with(state: &Arc<Mutex<BackendState>>, bridge: &Arc<dyn AndroidBridge>) {
+        let bridge = Arc::clone(bridge);
+        let state = Arc::clone(state);
         std::thread::spawn(move || {
             let mut batch = Vec::new();
             let mut map = HashMap::new();
@@ -177,6 +177,10 @@ impl AndroidBackend {
             }
             bridge.wake();
         });
+    }
+
+    fn run_detect(&self) {
+        Self::run_detect_with(&self.state, &self.bridge);
     }
 
     fn run_check_updates(&self) {

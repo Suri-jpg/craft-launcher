@@ -36,6 +36,8 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -43,8 +45,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -53,10 +58,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class CraftLauncherActivity extends NativeActivity {
     private static final String TAG = "CraftLauncher";
@@ -336,7 +344,7 @@ public class CraftLauncherActivity extends NativeActivity {
     public String httpGetCached(String urlStr, String etag) {
         HttpURLConnection conn = null;
         try {
-            conn = openFollowingRedirects(urlStr, "application/vnd.github+json", etag);
+            conn = openFollowingRedirects(urlStr, "application/vnd.github+json", etag, null);
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
                 return "304";
@@ -573,42 +581,71 @@ public class CraftLauncherActivity extends NativeActivity {
             File apkFile = new File(apkDir, safeName);
             HttpURLConnection conn = null;
             try {
-                conn = openFollowingRedirects(urlStr, "application/octet-stream", null);
+                conn = openFollowingRedirects(urlStr, "application/octet-stream", null, "identity");
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
                     nativeOnJobFinished(appId, false, "Falha ao baixar APK (HTTP " + code + ").");
                     return;
                 }
+                final String finalUrl = conn.getURL().toString();
                 long total = conn.getContentLengthLong();
                 if (total < 0) {
                     total = 0;
                 }
+                String acceptRanges = conn.getHeaderField("Accept-Ranges");
+                boolean supportsRange = total >= (4L * 1024L * 1024L)
+                        && acceptRanges != null
+                        && acceptRanges.toLowerCase(Locale.ROOT).contains("bytes");
+
                 nativeOnDownloadProgress(appId, 0, total);
 
-                long done = 0;
-                long lastEmit = System.currentTimeMillis();
-                byte[] buf = new byte[32 * 1024];
-                try (InputStream in = conn.getInputStream();
-                     FileOutputStream out = new FileOutputStream(apkFile)) {
-                    int n;
-                    while ((n = in.read(buf)) >= 0) {
-                        if (cancelled.get()) {
-                            //noinspection ResultOfMethodCallIgnored
-                            apkFile.delete();
-                            nativeOnJobFinished(appId, false, "cancelled");
+                boolean parallelOk = false;
+                if (supportsRange) {
+                    conn.disconnect();
+                    conn = null;
+                    parallelOk = downloadParallelRanges(appId, finalUrl, total, apkFile, cancelled);
+                }
+
+                if (!parallelOk) {
+                    if (cancelled.get()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        apkFile.delete();
+                        nativeOnJobFinished(appId, false, "cancelled");
+                        return;
+                    }
+                    if (conn == null) {
+                        conn = openFollowingRedirects(finalUrl, "application/octet-stream", null, "identity");
+                        int retryCode = conn.getResponseCode();
+                        if (retryCode < 200 || retryCode >= 300) {
+                            nativeOnJobFinished(appId, false, "Falha ao baixar APK (HTTP " + retryCode + ").");
                             return;
                         }
-                        out.write(buf, 0, n);
-                        done += n;
-                        long now = System.currentTimeMillis();
-                        if (now - lastEmit >= 150) {
-                            nativeOnDownloadProgress(appId, done, total);
-                            lastEmit = now;
-                        }
                     }
-                    out.flush();
+                    long done = 0;
+                    long lastEmit = System.currentTimeMillis();
+                    byte[] buf = new byte[256 * 1024];
+                    try (InputStream in = new BufferedInputStream(conn.getInputStream(), 256 * 1024);
+                         OutputStream out = new BufferedOutputStream(new FileOutputStream(apkFile), 512 * 1024)) {
+                        int n;
+                        while ((n = in.read(buf)) >= 0) {
+                            if (cancelled.get()) {
+                                //noinspection ResultOfMethodCallIgnored
+                                apkFile.delete();
+                                nativeOnJobFinished(appId, false, "cancelled");
+                                return;
+                            }
+                            out.write(buf, 0, n);
+                            done += n;
+                            long now = System.currentTimeMillis();
+                            if (now - lastEmit >= 150) {
+                                nativeOnDownloadProgress(appId, done, total);
+                                lastEmit = now;
+                            }
+                        }
+                        out.flush();
+                    }
+                    nativeOnDownloadProgress(appId, done, total > 0 ? total : done);
                 }
-                nativeOnDownloadProgress(appId, done, total > 0 ? total : done);
 
                 if (cancelled.get()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -645,6 +682,91 @@ public class CraftLauncherActivity extends NativeActivity {
                 }
             }
         });
+    }
+
+    private boolean downloadParallelRanges(
+            final String appId,
+            final String finalUrl,
+            final long total,
+            final File apkFile,
+            final AtomicBoolean cancelled) {
+        final int chunks = 6;
+        final long chunkSize = (total + chunks - 1) / chunks;
+        final AtomicLong doneBytes = new AtomicLong(0L);
+        final AtomicLong lastEmitMs = new AtomicLong(System.currentTimeMillis());
+        final AtomicReference<Throwable> firstError = new AtomicReference<>(null);
+        final CountDownLatch latch = new CountDownLatch(chunks);
+
+        try (RandomAccessFile raf = new RandomAccessFile(apkFile, "rw");
+             FileChannel channel = raf.getChannel()) {
+            raf.setLength(total);
+
+            for (int i = 0; i < chunks; i++) {
+                final long start = i * chunkSize;
+                final long end = Math.min(total - 1, start + chunkSize - 1);
+                if (start > end) {
+                    latch.countDown();
+                    continue;
+                }
+                downloadExecutor.execute(() -> {
+                    HttpURLConnection c = null;
+                    try {
+                        URL u = new URL(finalUrl);
+                        c = (HttpURLConnection) u.openConnection();
+                        c.setInstanceFollowRedirects(true);
+                        c.setConnectTimeout(15_000);
+                        c.setReadTimeout(60_000);
+                        c.setRequestMethod("GET");
+                        c.setRequestProperty("User-Agent", "CraftLauncher-Android");
+                        c.setRequestProperty("Accept", "application/octet-stream");
+                        c.setRequestProperty("Accept-Encoding", "identity");
+                        c.setRequestProperty("Range", "bytes=" + start + "-" + end);
+                        int code = c.getResponseCode();
+                        if (code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
+                            throw new IOException("Range HTTP " + code);
+                        }
+                        byte[] buf = new byte[256 * 1024];
+                        long pos = start;
+                        try (InputStream in = new BufferedInputStream(c.getInputStream(), 256 * 1024)) {
+                            int n;
+                            while ((n = in.read(buf)) >= 0) {
+                                if (cancelled.get() || firstError.get() != null) {
+                                    return;
+                                }
+                                ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
+                                while (bb.hasRemaining()) {
+                                    pos += channel.write(bb, pos);
+                                }
+                                long done = doneBytes.addAndGet(n);
+                                long now = System.currentTimeMillis();
+                                long prev = lastEmitMs.get();
+                                if (now - prev >= 150 && lastEmitMs.compareAndSet(prev, now)) {
+                                    nativeOnDownloadProgress(appId, done, total);
+                                }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        firstError.compareAndSet(null, t);
+                    } finally {
+                        if (c != null) {
+                            c.disconnect();
+                        }
+                        latch.countDown();
+                    }
+                });
+            }
+
+            latch.await();
+            channel.force(false);
+        } catch (Throwable t) {
+            firstError.compareAndSet(null, t);
+        }
+
+        if (cancelled.get() || firstError.get() != null) {
+            return false;
+        }
+        nativeOnDownloadProgress(appId, total, total);
+        return true;
     }
 
     private void proceedToInstall(String appId, String packageName, File apkFile) {
@@ -713,9 +835,9 @@ public class CraftLauncherActivity extends NativeActivity {
             int sessionId = installer.createSession(params);
             session = installer.openSession(sessionId);
 
-            try (InputStream in = new FileInputStream(apkFile);
+            try (InputStream in = new BufferedInputStream(new FileInputStream(apkFile), 512 * 1024);
                  OutputStream out = session.openWrite("base.apk", 0, apkFile.length())) {
-                byte[] buf = new byte[64 * 1024];
+                byte[] buf = new byte[512 * 1024];
                 int n;
                 while ((n = in.read(buf)) >= 0) {
                     out.write(buf, 0, n);
@@ -831,18 +953,21 @@ public class CraftLauncherActivity extends NativeActivity {
         });
     }
 
-    private static HttpURLConnection openFollowingRedirects(String urlStr, String accept, String etag) throws IOException {
+    private static HttpURLConnection openFollowingRedirects(String urlStr, String accept, String etag, String acceptEncoding) throws IOException {
         String current = urlStr;
         for (int i = 0; i < MAX_REDIRECTS; i++) {
             URL url = new URL(current);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(15_000);
-            conn.setReadTimeout(30_000);
+            conn.setReadTimeout(60_000);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("User-Agent", "CraftLauncher-Android");
             if (accept != null) {
                 conn.setRequestProperty("Accept", accept);
+            }
+            if (acceptEncoding != null) {
+                conn.setRequestProperty("Accept-Encoding", acceptEncoding);
             }
             if (etag != null && !etag.isEmpty() && i == 0) {
                 conn.setRequestProperty("If-None-Match", etag);

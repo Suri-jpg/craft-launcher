@@ -34,17 +34,21 @@ javac --release 11 -cp "$ANDROID_JAR" -d "$WORK_DIR/classes" \
 find "$WORK_DIR/classes" -name '*.class' -print0 | xargs -0 "$D8" --min-api 26 --lib "$ANDROID_JAR" --output "$WORK_DIR/dex"
 
 "$AAPT2" compile --dir "$WORK_DIR/res" -o "$WORK_DIR/res.zip"
+MANIFEST_PATH="$WORK_DIR/AndroidManifest.xml"
+cp "$ROOT_DIR/packaging/android/AndroidManifest.xml" "$MANIFEST_PATH"
 VERSION_ARGS=()
 if [[ -n "${ANDROID_VERSION_CODE:-}" ]]; then
+  sed -i -E "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"${ANDROID_VERSION_CODE}\"/" "$MANIFEST_PATH"
   VERSION_ARGS+=(--version-code "$ANDROID_VERSION_CODE")
 fi
 if [[ -n "${ANDROID_VERSION_NAME:-}" ]]; then
+  sed -i -E "s/android:versionName=\"[^\"]*\"/android:versionName=\"${ANDROID_VERSION_NAME}\"/" "$MANIFEST_PATH"
   VERSION_ARGS+=(--version-name "$ANDROID_VERSION_NAME")
 fi
 "$AAPT2" link \
   "${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}" \
   -o "$WORK_DIR/unaligned.apk" \
-  --manifest "$ROOT_DIR/packaging/android/AndroidManifest.xml" \
+  --manifest "$MANIFEST_PATH" \
   -I "$ANDROID_JAR" \
   "$WORK_DIR/res.zip" \
   --auto-add-overlay
@@ -95,4 +99,7 @@ unzip -p "$OUT_APK" lib/arm64-v8a/libcraft_launcher_android.so > "$WORK_DIR/veri
 readelf -lW "$WORK_DIR/verified.so" | awk '$1 == "LOAD" { if ($NF != "0x4000") { print "Invalid ELF PT_LOAD alignment: " $NF > "/dev/stderr"; bad=1 } } END { if (bad) exit 1 }'
 "$AAPT2" dump badging "$OUT_APK" | grep -F "package: name='ai.storyteller.craftlauncher.tablet'"
 "$AAPT2" dump badging "$OUT_APK" | grep -F "native-code: 'arm64-v8a'"
+if [[ -n "${ANDROID_VERSION_NAME:-}" ]]; then
+  "$AAPT2" dump badging "$OUT_APK" | grep -F "versionName='${ANDROID_VERSION_NAME}'"
+fi
 echo "Built APK: $OUT_APK"
