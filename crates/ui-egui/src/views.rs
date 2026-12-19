@@ -243,7 +243,7 @@ impl LauncherUi {
         let ramp = header_wide_ramp(width);
         let tab_sizes = header_page_sizes(&choices, nightly_visible, ramp);
         let tabs_w = header_pages_width(ui, &choices, &tab_sizes);
-        let logo_style = self.settings.logo;
+        let logo_style = self.theme_layout_shown().logo;
         let logo = crate::brand::size(logo_style, false);
         let side_pad: f32 = if bar == TitleBar::MacOs {
             8.0
@@ -1100,7 +1100,15 @@ impl LauncherUi {
         });
     }
 
-    fn open_header_page(&mut self, active: Option<Page>) {
+    pub(crate) fn open_header_page(&mut self, active: Option<Page>) {
+        if self.theme_leave_guard().is_some() && !self.suite.is_saving() {
+            self.theme_build.asking = Some(crate::theme_builder::Next::Header(active));
+            return;
+        }
+        self.show_header_page(active);
+    }
+
+    pub(crate) fn show_header_page(&mut self, active: Option<Page>) {
         self.dialog = None;
         self.detail = None;
         self.detail_catalog_navigation = false;
@@ -1328,7 +1336,7 @@ impl LauncherUi {
             }
             self.grid_block(ui, ids, bridge);
         }
-        ui.add_space(24.0);
+        crate::sheet::end_space(ui, 24.0);
     }
 
     fn grid_block(&mut self, ui: &mut Ui, ids: &[&'static str], bridge: bool) {
@@ -1436,6 +1444,11 @@ impl LauncherUi {
         style.paint_hover(ui, rect, t.app_ink(app), lit);
         // The drag mark on the card's left edge, above the card's own click (Jeremy, 05/12).
         self.order_mark(ui, crate::card_order::card_mark_zone(rect), app.id, app.name);
+        // Card style: the Classic card arranges the same parts its own way (`card_classic`).
+        if style.look == crate::card_style::CardLook::Classic {
+            self.card_classic(ui, &entry, rect, icon_size, lit, in_colour);
+            return;
+        }
         // No transfer edge on cards: the card's own progress bar already shows the transfer, and a
         // second bar along the bottom said the same thing twice (Jeremy, 03/12). Table rows keep it.
         let icon_rect = style.icon(geometry.icon, lit);
@@ -1542,47 +1555,55 @@ impl LauncherUi {
                 let width = actions.available_width();
                 self.primary_button(&mut actions, &entry, id, &status, width, Place::Card);
             } else {
-                // The lifetime total helps someone choose an app, so it sits with the download
-                // size on cards not yet installed, and stands alone when no size is known.
-                // "Available to install" is gone: the Install button already says it
-                // (Jeremy, 05/12).
-                let size = self.card_size(&entry, &status);
-                let total = entry.downloads.map(crate::card_parts::downloads_text);
-                let icon = (size.is_some() || total.is_some()).then(|| crate::icons::glyph("download")).flatten();
-                let (text, tip) = match (total, size) {
-                    (Some(total), Some((size, tip))) => (format!("{total} · {size}"), Some(tip)),
-                    (None, Some((size, tip))) => (size, Some(tip)),
-                    (Some(total), None) => (total, None),
-                    (None, None) if status == AppStatus::Unavailable && matches!(self.primary_action(&entry, &status), Primary::Download(_)) => {
-                        (String::new(), None)
-                    }
-                    (None, None) if status != AppStatus::Available => (model::entry_status_text(&entry, &status, self.caps.manage_apps).0, None),
-                    (None, None) => (String::new(), None),
-                };
-                // The info takes the width of its text and the button takes the rest of the row, so
-                // the button grows when less is known about the download and shrinks when more is
-                // (Jeremy, 05/12). The text is cut short only to keep the button at its least width.
-                if !text.is_empty() {
-                    let gap = actions.spacing().item_spacing.x;
-                    let icon_w = if icon.is_some() { 12.0 + gap } else { 0.0 };
-                    let text_w = actions.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(12.0), t.muted).size().x.ceil();
-                    let least = self.primary_least_width(&actions, &entry, &status);
-                    let info = vec2((icon_w + text_w).min((actions.available_width() - gap - least).floor().max(0.0)), action_h);
-                    actions.allocate_ui_with_layout(info, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.set_min_size(info);
-                        if let Some(icon) = icon {
-                            ui.add(egui::Image::new(icon).fit_to_exact_size(vec2(12.0, 12.0)).tint(t.muted));
-                        }
-                        let label = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(t.muted)).truncate().selectable(false));
-                        if let Some(tip) = tip {
-                            label.on_hover_text(tip);
-                        }
-                    });
-                }
-                let width = actions.available_width();
-                self.primary_button(&mut actions, &entry, id, &status, width, Place::Card);
+                self.info_then_primary(&mut actions, &entry, id, &status, action_h, 0.0);
             }
         }
+    }
+
+    /// The main button of a card whose app is not installed, after what is known of the download:
+    /// the lifetime total and the size, or why there is nothing to install. `keep`: the width left
+    /// free after the button, for what a card draws there (a Classic card's Pin and menu).
+    fn info_then_primary(&mut self, actions: &mut Ui, entry: &AppEntry, id: &str, status: &AppStatus, action_h: f32, keep: f32) {
+        let t = Tokens::get(actions.ctx());
+        // The lifetime total helps someone choose an app, so it sits with the download
+        // size on cards not yet installed, and stands alone when no size is known.
+        // "Available to install" is gone: the Install button already says it
+        // (Jeremy, 05/12).
+        let size = self.card_size(entry, status);
+        let total = entry.downloads.map(crate::card_parts::downloads_text);
+        let icon = (size.is_some() || total.is_some()).then(|| crate::icons::glyph("download")).flatten();
+        let (text, tip) = match (total, size) {
+            (Some(total), Some((size, tip))) => (format!("{total} · {size}"), Some(tip)),
+            (None, Some((size, tip))) => (size, Some(tip)),
+            (Some(total), None) => (total, None),
+            (None, None) if *status == AppStatus::Unavailable && matches!(self.primary_action(entry, status), Primary::Download(_)) => {
+                (String::new(), None)
+            }
+            (None, None) if *status != AppStatus::Available => (model::entry_status_text(entry, status, self.caps.manage_apps).0, None),
+            (None, None) => (String::new(), None),
+        };
+        // The info takes the width of its text and the button takes the rest of the row, so
+        // the button grows when less is known about the download and shrinks when more is
+        // (Jeremy, 05/12). The text is cut short only to keep the button at its least width.
+        if !text.is_empty() {
+            let gap = actions.spacing().item_spacing.x;
+            let icon_w = if icon.is_some() { 12.0 + gap } else { 0.0 };
+            let text_w = actions.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(12.0), t.muted).size().x.ceil();
+            let least = self.primary_least_width(actions, entry, status);
+            let info = vec2((icon_w + text_w).min((actions.available_width() - keep - gap - least).floor().max(0.0)), action_h);
+            actions.allocate_ui_with_layout(info, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(info);
+                if let Some(icon) = icon {
+                    ui.add(egui::Image::new(icon).fit_to_exact_size(vec2(12.0, 12.0)).tint(t.muted));
+                }
+                let label = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(t.muted)).truncate().selectable(false));
+                if let Some(tip) = tip {
+                    label.on_hover_text(tip);
+                }
+            });
+        }
+        let width = (actions.available_width() - keep).max(0.0);
+        self.primary_button(actions, entry, id, status, width, Place::Card);
     }
 
     fn transfer_edge(painter: &egui::Painter, rect: Rect, entry: &AppEntry, t: &Tokens) {
@@ -2522,8 +2543,13 @@ impl LauncherUi {
             .download_kinds()
             .iter()
             .filter_map(|k| {
-                pick_asset(r, &stems, p, &[*k])
-                    .map(|(a, _)| (format!("{} · {}", crate::i18n::t(k.label()), widgets::human_bytes(a.size)), a.url.clone()))
+                pick_asset(r, &stems, p, &[*k]).map(|(a, _)| {
+                    let label = match widgets::known_bytes(a.size) {
+                        Some(size) => format!("{} · {size}", crate::i18n::t(k.label())),
+                        None => crate::i18n::t(k.label()).to_string(),
+                    };
+                    (label, a.url.clone())
+                })
             })
             .collect();
         if !options.is_empty() {
@@ -2667,6 +2693,9 @@ pub(crate) fn launcher_asset(
     };
     pick_asset(r, &[artcraft_launcher_core::catalog::LAUNCHER_ID], p, kinds).map(|(a, _)| a)
 }
+
+#[path = "card_classic.rs"]
+mod card_classic;
 
 #[cfg(test)]
 mod tests {

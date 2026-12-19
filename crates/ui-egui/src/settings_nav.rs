@@ -1,5 +1,5 @@
 //! The Settings side menu: a button per category, and under a category with pages of its own
-//! (Appearance: Theme, Layout, App icons) those pages, shown like a dropdown while the category
+//! (Appearance: Themes, Customize, Display, App icons) those pages, shown like a dropdown while the category
 //! is open (Jeremy, 15/12: Appearance had grown too long for one page).
 //!
 //! Invariants:
@@ -22,17 +22,22 @@ use crate::theme::{self, Tokens};
 /// A page inside a Settings category.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SubPage {
+    /// The theme gallery: pick a theme.
     #[default]
-    Theme,
-    Layout,
+    Themes,
+    /// Edit the theme picked, or make one from it.
+    Customize,
+    /// The choices that are the same for every theme: mode, density, text size, icon size.
+    Display,
     AppIcons,
 }
 
 impl SubPage {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Theme => tl!("Theme"),
-            Self::Layout => tl!("Layout"),
+            Self::Themes => tl!("Themes"),
+            Self::Customize => tl!("Customize"),
+            Self::Display => tl!("Display"),
             Self::AppIcons => tl!("App icons"),
         }
     }
@@ -47,6 +52,8 @@ const TEXT_INSET: f32 = 18.0;
 const PAGE_INDENT: f32 = 14.0;
 /// How far the guide, and the open page's stretch of it, stop short of the rows around them.
 const GUIDE_INSET: f32 = 6.0;
+/// The radius of the dot on a page's row while it has changes that are not saved.
+const UNSAVED_DOT: f32 = 3.0;
 
 /// Whether the theme rounds the menu's buttons, so they cannot share their edges.
 fn rounded(t: &Tokens) -> bool {
@@ -131,7 +138,7 @@ impl LauncherUi {
     /// The pages `category` opens into, in menu order; empty for a category of one page.
     pub(crate) fn settings_pages(&self, category: Category) -> Vec<SubPage> {
         match category {
-            Category::Appearance => [SubPage::Theme, SubPage::Layout, SubPage::AppIcons]
+            Category::Appearance => [SubPage::Themes, SubPage::Customize, SubPage::Display, SubPage::AppIcons]
                 .into_iter()
                 .filter(|page| *page != SubPage::AppIcons || self.caps.manage_apps)
                 .collect(),
@@ -200,7 +207,21 @@ impl LauncherUi {
                 size
             };
             let open = self.settings_page == page;
-            let response = page_row(ui, page, size, open, !fit, !apart);
+            let mut response = page_row(ui, page, size, open, !fit, !apart);
+            // Changes wait on Customize: a dot says so from any page of the category, and where
+            // the save bar is.
+            if page == SubPage::Customize && self.theme_has_unsaved_changes() {
+                let t = Tokens::get(ui.ctx());
+                let at = if fit {
+                    response.rect.right_top() + vec2(-UNSAVED_DOT - 3.0, UNSAVED_DOT + 4.0)
+                } else {
+                    response.rect.right_center() - vec2(16.0, 0.0)
+                };
+                ui.painter().circle_filled(at, UNSAVED_DOT, t.accent);
+                let says = tl!("Unsaved changes");
+                ui.ctx().accesskit_node_builder(response.id, |node| node.set_description(says));
+                response = response.on_hover_text(says);
+            }
             if response.clicked() {
                 self.settings_page = page;
             }

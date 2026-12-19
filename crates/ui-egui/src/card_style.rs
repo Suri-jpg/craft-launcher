@@ -1,4 +1,4 @@
-//! Card options (Settings > Appearance > Layout): the shape of the cards of the Apps and Nightly
+//! Card options (Settings > Appearance > Theme, Cards): the shape of the cards of the Apps and Nightly
 //! grids, how far apart they sit, and whether a card takes its app's colour under the pointer.
 //! Together they bring back the card grid the launcher had before the design system: tall cards
 //! that share their edges and light up in the app's colour.
@@ -40,8 +40,33 @@ const ICON_LIFT: f32 = 4.0;
 /// How much of the app's colour washes over a card under the pointer.
 const WASH: f32 = 0.06;
 
+/// How the parts of an Apps card are arranged (Customize > Cards > Card style).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CardLook {
+    /// The card the launcher had before the design system (`card_classic`): the version and the
+    /// repository link along the top, and Pin and the menu in the row of actions.
+    Classic,
+    /// The design system's card: the icon and the texts, the "…" button in the corner. Also what
+    /// a style this launcher does not know reads as.
+    #[default]
+    #[serde(other)]
+    Modern,
+}
+
+impl CardLook {
+    pub const ALL: [Self; 2] = [Self::Modern, Self::Classic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Modern => crate::i18n::t("Modern"),
+            Self::Classic => crate::i18n::t("Classic"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CardStyle {
+    pub look: CardLook,
     pub shape_pct: u16,
     pub gap_pct: u16,
     pub colour_hover: bool,
@@ -49,20 +74,29 @@ pub struct CardStyle {
     /// publisher or version line (the Compact cards switch; Jeremy, 18/12/2026, from a request
     /// for a view "where you only see the logos, buttons and app name"). The table and the
     /// details page still give the rest. It is its own switch, not Density's Compact: Compact
-    /// keeps every text and only tightens the room around it.
+    /// keeps every text and only tightens the room around it. A Classic card keeps its top strip,
+    /// with the version or build and the repository link: the strip is what makes the card
+    /// Classic, and the switch's help says so while the style is Classic.
     pub minimal: bool,
 }
 
 impl CardStyle {
-    pub const DEFAULT: Self = Self { shape_pct: 0, gap_pct: 100, colour_hover: false, minimal: false };
+    pub const DEFAULT: Self = Self { look: CardLook::Modern, shape_pct: 0, gap_pct: 100, colour_hover: false, minimal: false };
 
     /// The style `settings` asks for, each value inside its range.
     pub fn of(settings: &Settings) -> Self {
+        Self::of_layout(&crate::theme_layout::ThemeLayout::of(settings))
+    }
+
+    /// The style of a theme's card layout, each value inside its range: the saved one, or the
+    /// Theme page's draft while it has one.
+    pub fn of_layout(layout: &crate::theme_layout::ThemeLayout) -> Self {
         Self {
-            shape_pct: settings.card_shape_pct.min(*SHAPE.end()),
-            gap_pct: settings.card_gap_pct.clamp(*GAP.start(), *GAP.end()),
-            colour_hover: settings.card_colour_hover,
-            minimal: settings.card_minimal,
+            look: layout.card_look,
+            shape_pct: layout.card_shape_pct.min(*SHAPE.end()),
+            gap_pct: layout.card_gap_pct.clamp(*GAP.start(), *GAP.end()),
+            colour_hover: layout.card_colour_hover,
+            minimal: layout.card_minimal,
         }
     }
 
@@ -118,13 +152,19 @@ impl CardStyle {
         if !self.colour_hover || lit <= 0.0 {
             return Vec::new();
         }
-        let inside = rect.shrink(HAIRLINE);
-        let corner = crate::theme_shape::corner((t.shape.panel - HAIRLINE).max(0.0), inside);
-        // The rule keeps to the flat of the top edge, clear of a theme's round corners.
-        let flat = inside.shrink2(vec2(f32::from(corner.nw), 0.0));
-        let rule = Rect::from_min_size(flat.min, vec2(flat.width() * lit, RULE_H));
-        vec![egui::Shape::rect_filled(inside, corner, crate::theme::tint(colour, WASH * lit)), egui::Shape::rect_filled(rule, 0.0, colour)]
+        accent_shapes(t, rect, colour, lit, lit)
     }
+}
+
+/// A box at `rect` marked in `colour`, as a card under the pointer is: a faint wash (`wash` times
+/// the hover's own) and a rule along the top edge, `rule` of its length from the left.
+pub fn accent_shapes(t: &Tokens, rect: Rect, colour: Color32, wash: f32, rule: f32) -> Vec<egui::Shape> {
+    let inside = rect.shrink(HAIRLINE);
+    let corner = crate::theme_shape::corner((t.shape.panel - HAIRLINE).max(0.0), inside);
+    // The rule keeps to the flat of the top edge, clear of a theme's round corners.
+    let flat = inside.shrink2(vec2(f32::from(corner.nw), 0.0));
+    let rule = Rect::from_min_size(flat.min, vec2(flat.width() * rule.clamp(0.0, 1.0), RULE_H));
+    vec![egui::Shape::rect_filled(inside, corner, crate::theme::tint(colour, WASH * wash)), egui::Shape::rect_filled(rule, 0.0, colour)]
 }
 
 fn id() -> egui::Id {

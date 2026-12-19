@@ -211,18 +211,28 @@ pub(crate) fn note(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(crate::settings_dialog::scaled(ui, 12.0)).color(t.muted));
 }
 
-/// The card in the context column beside a Settings page, under its title. It is the column's
-/// only card, so nothing follows it: a gap after it made the column scroll with nothing more to show.
+/// A card in the context column beside a Settings page, under its title. No gap follows it: after
+/// the column's last card, one made the column scroll with nothing more to show.
 pub(crate) fn context_card(ui: &mut Ui, title: &str, height: f32, body: impl FnOnce(&mut Ui)) {
+    let title = egui::Label::new(widgets::heading(title, scaled(ui, 15.0), Tokens::get(ui.ctx()).ink));
+    context_card_under(ui, title, height, body);
+}
+
+/// [`context_card`], for a caller that marks the card: where it is, and a place over its fill
+/// and under its title and body, to paint into.
+pub(crate) fn context_card_under(ui: &mut Ui, title: egui::Label, height: f32, body: impl FnOnce(&mut Ui)) -> (egui::Rect, egui::layers::ShapeIdx) {
     let t = Tokens::get(ui.ctx());
     let card = crate::boxes::context(&t).inner_margin(egui::Margin::symmetric(20, 18)).show(ui, |ui| {
+        let under = ui.painter().add(egui::Shape::Noop);
         ui.set_min_height((height - 38.0).max(0.0));
         ui.set_width(ui.available_width());
-        ui.label(widgets::heading(title, crate::settings_dialog::scaled(ui, 15.0), t.ink));
+        ui.add(title);
         ui.add_space(10.0);
         body(ui);
+        under
     });
     crate::boxes::bevel(ui, card.response.rect);
+    (card.response.rect, card.inner)
 }
 
 impl LauncherUi {
@@ -247,8 +257,9 @@ impl LauncherUi {
             }
             Updates => self.settings_updates(ui),
             Appearance => match self.settings_page {
-                SubPage::Theme => self.settings_appearance_theme(ui),
-                SubPage::Layout => self.settings_appearance_layout(ui),
+                SubPage::Themes => self.settings_appearance_themes(ui, host),
+                SubPage::Customize => self.settings_appearance_customize(ui),
+                SubPage::Display => self.settings_appearance_display(ui),
                 SubPage::AppIcons => {
                     if self.caps.manage_apps {
                         self.settings_app_icons(ui, host);
@@ -267,6 +278,37 @@ impl LauncherUi {
         }
     }
 
+    /// Customize's save bar, for the theme as this frame's edits left it. Nothing on another page.
+    fn settings_save_bar(&mut self, ui: &mut Ui) {
+        if self.settings_category == Category::Appearance && self.settings_page == SubPage::Customize {
+            let shown = self.theme_to_edit(ui.ctx().theme() == egui::Theme::Dark);
+            self.theme_save_bar(ui, shown.as_ref());
+        }
+    }
+
+    // Reserve the previous frame's measured height outside the scrolling column.
+    fn save_bar_space(&self, ui: &Ui) -> Option<f32> {
+        (self.settings_category == Category::Appearance && self.settings_page == SubPage::Customize)
+            .then(|| ui.data(|d| d.get_temp::<f32>(egui::Id::unique("settings-context-save-bar"))).unwrap_or_default())
+    }
+    fn pinned_save_bar(&mut self, ui: &mut Ui, width: f32, page: &egui::Visuals, reserved: Option<f32>) {
+        if let Some(taken) = reserved {
+            let bar = egui::Id::unique("settings-context-save-bar");
+            let top = ui.cursor().top();
+            ui.scope(|ui| {
+                *ui.visuals_mut() = page.clone();
+                ui.set_width(sheet::scrolled_width(ui, width));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                self.settings_save_bar(ui);
+            });
+            let took = ui.cursor().top() - top;
+            let took = if took > 0.0 { took + ui.spacing().item_spacing.y } else { 0.0 };
+            ui.data_mut(|d| d.insert_temp(bar, took));
+            if (took - taken).abs() > 0.5 {
+                ui.ctx().request_discard("the theme save bar changed height");
+            }
+        }
+    }
     fn settings_context_cards(&mut self, ui: &mut Ui, host: &mut dyn Host) {
         use Category::*;
         if self.settings_category == Appearance {
@@ -332,6 +374,9 @@ impl LauncherUi {
     }
 
     pub(crate) fn settings_categories(&mut self, ui: &mut Ui, host: &mut dyn Host) -> bool {
+        // The margin kept under a Settings column. A page over by less than it takes it and
+        // does not scroll (`sheet::fitted_scroll`).
+        const BOTTOM_MARGIN: f32 = 12.0;
         let size = sheet::content_rect(ui.ctx()).size();
         let scale = crate::settings_shell::window_scale(size.x);
         if scale > 1.0 {
@@ -357,7 +402,7 @@ impl LauncherUi {
         // The room that is left under the Done arrow, less a margin above the window's edge. A
         // fixed guess here left a band unused, so a page a little taller than the guess scrolled
         // by a few points with empty room under it.
-        let height = (ui.available_height() - 12.0).max(80.0);
+        let height = (ui.available_height() - BOTTOM_MARGIN).max(80.0);
         let t = Tokens::get(ui.ctx());
         if avail >= 640.0 {
             let crate::settings_shell::Shell { gap, nav: sidebar, aside, center } = crate::settings_shell::shell(avail, scale);
@@ -389,7 +434,9 @@ impl LauncherUi {
                 ui.vertical(|ui| {
                     ui.set_width(center);
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    egui::ScrollArea::vertical().id_salt(self.settings_scroll_salt()).max_height(height).show(ui, |ui| {
+                    let reserved = if aside.is_none() { self.save_bar_space(ui) } else { None };
+                    let room = (height - reserved.unwrap_or_default()).max(80.0);
+                    sheet::fitted_scroll(ui, self.settings_scroll_salt(), room, BOTTOM_MARGIN, |ui| {
                         *ui.visuals_mut() = page.clone();
                         ui.set_width(sheet::scrolled_width(ui, center));
                         ui.ctx().data_mut(|d| {
@@ -401,16 +448,20 @@ impl LauncherUi {
                             self.settings_context_cards(ui, host);
                         }
                     });
+                    self.pinned_save_bar(ui, center, &page, reserved);
                 });
                 if let Some(aside) = aside {
                     ui.vertical(|ui| {
                         ui.set_width(aside);
-                        egui::ScrollArea::vertical().id_salt(("settings-context", self.settings_category as u8)).max_height(height).show(ui, |ui| {
+                        let reserved = self.save_bar_space(ui);
+                        let room = (height - reserved.unwrap_or_default()).max(80.0);
+                        sheet::fitted_scroll(ui, ("settings-context", self.settings_category as u8), room, BOTTOM_MARGIN, |ui| {
                             *ui.visuals_mut() = page.clone();
                             ui.set_width(sheet::scrolled_width(ui, aside));
                             ui.spacing_mut().item_spacing.x = 6.0;
                             self.settings_context_cards(ui, host);
                         });
+                        self.pinned_save_bar(ui, aside, &page, reserved);
                     });
                 }
             });
@@ -439,11 +490,12 @@ impl LauncherUi {
                 });
             }
             ui.add_space(12.0);
-            let body_h = (ui.available_height() - 12.0).max(80.0);
+            let reserved = self.save_bar_space(ui);
+            let body_h = (ui.available_height() - BOTTOM_MARGIN - reserved.unwrap_or_default()).max(80.0);
             let page = sheet::quiet_scroll(ui, &t);
             let body_w = ui.available_width();
-            egui::ScrollArea::vertical().id_salt(self.settings_scroll_salt()).max_height(body_h).show(ui, |ui| {
-                *ui.visuals_mut() = page;
+            sheet::fitted_scroll(ui, self.settings_scroll_salt(), body_h, BOTTOM_MARGIN, |ui| {
+                *ui.visuals_mut() = page.clone();
                 ui.set_width(sheet::scrolled_width(ui, body_w));
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(egui::Id::unique(crate::settings_general::PAGE_SCROLL), ui.clip_rect().top() - ui.cursor().top()));
@@ -451,7 +503,11 @@ impl LauncherUi {
                 ui.add_space(section_gap(ui));
                 self.settings_context_cards(ui, host);
             });
+            self.pinned_save_bar(ui, body_w, &page, reserved);
         }
+        // The question about unsaved theme changes, whichever page asked. It takes Escape
+        // before Settings does.
+        self.theme_ask(ui);
         ui.set_min_height(height);
         close
     }

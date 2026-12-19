@@ -1035,6 +1035,43 @@ impl LauncherUi {
             if ui.cursor().top() > notices_top {
                 ui.add_space(12.0);
             }
+            if visible.is_empty() && enabled && self.nightly.backend.is_some() {
+                let state = &self.nightly;
+                let failed = state.scheduling_error.is_some()
+                    || entries.iter().any(|e| {
+                        (matches!(e.latest, Some(LatestRelease::Failed(_))) || state.statuses.get(e.app.id).is_some_and(|s| s.message.is_some()))
+                            && !state.is_hidden_uncatalogued(e, now)
+                    });
+                let message = if state.checking {
+                    tl!("Looking for developer builds…")
+                } else if !failed && state.catalog_has_fresh_entry(now) {
+                    tl!("No developer builds are available right now.")
+                } else if failed || state.attempted_at.is_some() {
+                    tl!("Couldn’t load developer builds. Check your connection and try again.")
+                } else {
+                    tl!("Check for updates to find developer builds.")
+                };
+                let retry = !state.checking
+                    && state.held_back_until.is_none_or(|at| now >= at)
+                    && state.statuses.values().all(|status| status.retry_at.is_none_or(|at| now >= at));
+                let next = state.attempted_at.filter(|at| *at <= now).map(|at| at.saturating_add(NightlyStatus::MANUAL_COALESCE));
+                crate::boxes::sunken(&tokens).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(message).wrap());
+                    if !retry {
+                        return;
+                    }
+                    if let Some(wait) = retry_line(next, now) {
+                        ui.label(wait);
+                        if let Some(at) = next {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_secs(at.saturating_sub(now) as u64));
+                        }
+                    } else if crate::widgets::button(ui, tl!("Check again"), crate::widgets::Kind::Secondary, 0.0).clicked() {
+                        self.act(UiAction::NightlyCommand(Command::CheckForUpdates { force: true }));
+                    }
+                });
+                return;
+            }
             if self.settings.view == crate::settings::ViewMode::Table {
                 // The frame, heading row and dividers every table shares (`table.rs`), as on Apps.
                 use crate::table::{HEADER_H, SIDE};
@@ -1064,7 +1101,7 @@ impl LauncherUi {
                         }
                     }
                 });
-                ui.add_space(24.0);
+                crate::sheet::end_space(ui, 24.0);
                 return;
             }
             // The same grid as the Apps page (`views::grid_block`): row heights, gaps and card
@@ -1090,7 +1127,7 @@ impl LauncherUi {
                     ui.add_space(crate::card_parts::card_row_space(ui));
                 }
             }
-            ui.add_space(24.0);
+            crate::sheet::end_space(ui, 24.0);
         }
     }
 
@@ -1287,6 +1324,12 @@ impl LauncherUi {
         style.paint_hover(ui, rect, tokens.app_ink(entry.app), lit);
         // The same drag mark as an Apps card (`card_order`).
         self.order_mark(ui, crate::card_order::card_mark_zone(rect), entry.app.id, entry.app.name);
+        // Card style: the Classic card arranges the same parts its own way (`nightly_classic`).
+        if style.look == crate::card_style::CardLook::Classic {
+            let at = nightly_classic::At { rect, icon_size, lit };
+            self.nightly_card_classic(ui, entry, footer, at, blocked, nightly_only);
+            return;
+        }
         let part = |ui: &mut Ui, salt: &'static str, rect: egui::Rect, layout: Layout| {
             ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(layout))
         };
@@ -1522,6 +1565,9 @@ impl LauncherUi {
         self.nightly.return_focus = Some(return_focus);
     }
 }
+
+#[path = "nightly_classic.rs"]
+mod nightly_classic;
 
 #[cfg(test)]
 mod tests {
@@ -3115,6 +3161,27 @@ mod polish_tests {
     }
 
     #[test]
+    fn an_empty_nightly_page_explains_a_failed_check_and_can_retry() {
+        let sent: Commands = Rc::default();
+        let card = Card {
+            installed: None,
+            latest: Some(LatestRelease::Failed("offline".into())),
+            status: Some(NightlyStatus { attempted_at: Some(1000), ..Default::default() }),
+            ..current()
+        };
+        let mut harness = page(560.0, ThemeChoice::Dark, card, sent.clone());
+        harness.get_by_label("Couldn’t load developer builds. Check your connection and try again.");
+        harness.get_by_label("Retry available in 1 min");
+        assert!(harness.query_by_label("Check again").is_none());
+        harness.state_mut().as_mut().unwrap().nightly.attempted_at = Some(1000 - NightlyStatus::MANUAL_COALESCE);
+        harness.run_steps(4);
+        sent.borrow_mut().clear();
+        harness.get_by_label("Check again").click();
+        harness.run_steps(4);
+        assert!(sent.borrow().iter().any(|c| matches!(c, Command::CheckForUpdates { force: true })));
+    }
+
+    #[test]
     fn a_narrow_table_row_keeps_its_actions_inside_the_row() {
         // Update and Open beside the identity need more room than a narrow row has (the web build
         // and the preview go below the desktop's minimum width); they drop below it instead.
@@ -3764,6 +3831,47 @@ mod polish_tests {
         assert!(compact.abs() <= 1.5, "the name is centred on the icon: {compact}");
     }
 
+    /// Card style Classic arranges a Nightly card as it does an Apps card: a strip along the top
+    /// with the repository link, above the icon, and the "…" menu in the row of actions beside
+    /// Open. A Modern card has no such link, and its menu at the top.
+    #[test]
+    fn a_classic_nightly_card_has_the_strip_on_top_and_the_menu_beside_open() {
+        use crate::card_style::CardLook;
+        let mut harness = page(1180.0, ThemeChoice::Dark, current(), Rc::default());
+        let menu_by_open = |harness: &Harness<'static, Option<LauncherUi>>| {
+            let (menu, open) = (more_actions(harness, egui::accesskit::Role::Button).rect(), harness.get_by_label("Open").rect());
+            menu.y_range().intersects(open.y_range())
+        };
+        assert!(harness.query_by_label("GitHub: PhotoCraft").is_none(), "a Modern card has no strip");
+        assert!(!menu_by_open(&harness), "a Modern card has its menu at the top");
+        harness.state_mut().as_mut().unwrap().settings.card_look = CardLook::Classic;
+        harness.run_steps(5);
+        let link = harness.get_by_role_and_label(egui::accesskit::Role::Link, "GitHub: PhotoCraft").rect();
+        let icon = harness.get_by_label_contains("PhotoCraft · Developer Build icon").rect();
+        assert!(link.bottom() <= icon.top(), "the strip is above the icon: {link:?} {icon:?}");
+        assert!(menu_by_open(&harness), "the menu is in the row of actions");
+        let (menu, open) = (more_actions(&harness, egui::accesskit::Role::Button).rect(), harness.get_by_label("Open").rect());
+        assert!(open.right() <= menu.left(), "Open keeps clear of the menu: {open:?} {menu:?}");
+    }
+
+    /// Compact cards on a Classic Nightly card, as on Apps: the strip stays, with its link above
+    /// the icon, and the tagline goes.
+    #[test]
+    fn a_compact_classic_nightly_card_keeps_its_strip_and_drops_the_tagline() {
+        use crate::card_style::CardLook;
+        let mut harness = page(1180.0, ThemeChoice::Dark, current(), Rc::default());
+        harness.state_mut().as_mut().unwrap().settings.card_look = CardLook::Classic;
+        harness.run_steps(5);
+        let tagline = artcraft_launcher_core::CraftApp::by_id("photocraft").map_or("", |app| app.tagline);
+        assert!(harness.query_all_by_label(tagline).count() > 0, "a Classic card shows its tagline");
+        harness.state_mut().as_mut().unwrap().settings.card_minimal = true;
+        harness.run_steps(5);
+        assert_eq!(harness.query_all_by_label(tagline).count(), 0, "a Compact card does not");
+        let link = harness.get_by_role_and_label(egui::accesskit::Role::Link, "GitHub: PhotoCraft").rect();
+        let icon = harness.get_by_label_contains("PhotoCraft · Developer Build icon").rect();
+        assert!(link.bottom() <= icon.top(), "the strip is still above the icon: {link:?} {icon:?}");
+    }
+
     /// Update all, joined to refresh as on Apps, starts one install per installed copy with a
     /// newer build, each bound to the build its card shows. A copy that is current offers none.
     #[test]
@@ -3960,6 +4068,19 @@ mod polish_tests {
         }
         assert!(harness.query_by_label("Check details").is_none(), "hidden unreleased apps must not trigger Check details");
         harness.get_by_label("Checked just now");
+
+        // If the last visible build is withdrawn, the verified catalog is still healthy.
+        let state = &mut harness.state_mut().as_mut().unwrap().nightly;
+        state.entries.iter_mut().find(|e| e.app.id == "photocraft").unwrap().latest = Some(LatestRelease::None);
+        harness.run_steps(4);
+        harness.get_by_label("No developer builds are available right now.");
+
+        // A failed partial sweep can also arrive through status alone.
+        let state = &mut harness.state_mut().as_mut().unwrap().nightly;
+        state.entries.iter_mut().find(|e| e.app.id == "gridcraft").unwrap().latest = None;
+        state.statuses.get_mut("gridcraft").unwrap().message = Some("The signed Developer Builds catalog is unavailable.".into());
+        harness.run_steps(4);
+        harness.get_by_label("Couldn’t load developer builds. Check your connection and try again.");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! The sample card's buttons lead to the app's real card; the other parts act only on the preview
 //! itself (the switch, the field) or not at all (the sample buttons, the menu picture), and say so.
 //! It draws real values only (the installed version, the chosen sizes) and invents no state.
-//! The sample card follows the card options of Layout (`card_style`): it is a small copy of a card
+//! The sample card follows the theme's card options (`card_style`): it is a small copy of a card
 //! of Apps as it is now, from the same geometry (its shape, up to [`SAMPLE_TALLEST`], its icon
 //! beside or above the text, its lines of description), the top of a second card sits below it
 //! at the chosen gap,
@@ -94,7 +94,7 @@ impl LauncherUi {
             let t = Tokens::get(ui.ctx());
             self.preview_caption(ui, &t);
             ui.add_space(10.0);
-            header(ui, self.settings.logo, &t);
+            header(ui, self.theme_layout_shown().logo, &t);
             ui.add_space(8.0);
             self.preview_card(ui, &t);
             ui.add_space(crate::density::block_gap(ui));
@@ -152,6 +152,20 @@ impl LauncherUi {
             let top = ui.cursor().top();
             // The hover colour goes here, over the surface and under the content.
             under = Some(ui.painter().add(egui::Shape::Noop));
+            let classic = style.look == crate::card_style::CardLook::Classic;
+            if classic {
+                // A Classic card's strip (`card_classic`): the version, and the link's place. Only
+                // drawn here: the real link is on the app's card.
+                let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), crate::density::control_h(ui) * 0.75), egui::Sense::hover());
+                let left = widgets::hud_galley(ui, version.as_deref().unwrap_or_default(), t.app_ink(app));
+                let right = widgets::hud_galley(ui, &format!("{} ↗", tl!("GitHub")), t.muted);
+                let at = |x: f32, galley: &egui::Galley| egui::pos2(x, strip.center().y - galley.size().y / 2.0);
+                ui.painter().galley(at(strip.left(), &left), left, t.app_ink(app));
+                ui.painter().galley(at(strip.right() - right.size().x, &right), right, t.muted);
+                ui.painter().hline(strip.x_range(), strip.bottom(), t.hairline());
+                ui.add_space(crate::density::block_gap(ui));
+            }
+            let version = version.filter(|_| !classic);
             let identity = |ui: &mut Ui| {
                 if let Some(image) = crate::icons::app_image(ui.ctx(), app.id, true) {
                     let (slot, _) = ui.allocate_exact_size(vec2(icon, icon), egui::Sense::hover());
@@ -227,7 +241,7 @@ impl LauncherUi {
         let mode = if t.dark { Mode::Dark } else { Mode::Light };
         let shown =
             self.suite.draft().cloned().or_else(|| self.suite.look().themes[usize::from(ui.ctx().theme() == egui::Theme::Dark)].as_deref().cloned());
-        let info = shown.and_then(|theme| crate::theme_draft::drawn_color(&theme, mode, "status.info.fg")).map(|c| {
+        let info = shown.and_then(|theme| crate::theme_draft::drawn_color(&theme, mode, "status.info.text")).map(|c| {
             let [r, g, b, _] = c.0;
             egui::Color32::from_rgb(r, g, b)
         });
