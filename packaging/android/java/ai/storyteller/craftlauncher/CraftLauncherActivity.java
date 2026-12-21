@@ -86,6 +86,7 @@ public class CraftLauncherActivity extends NativeActivity {
     private static native void nativeOnDownloadProgress(String appId, long done, long total);
     private static native void nativeOnDownloadReady(String appId, String label);
     private static native void nativeOnInstallPhase(String appId);
+    private static native void nativeOnLinksChanged();
     private static native void nativeOnJobFinished(String appId, boolean ok, String message);
 
     private static volatile boolean nativeLoaded = true;
@@ -106,6 +107,16 @@ public class CraftLauncherActivity extends NativeActivity {
         }
         try {
             nativeOnDownloadReady(appId, label);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void deliverLinksChanged() {
+        if (!nativeLoaded) {
+            return;
+        }
+        try {
+            nativeOnLinksChanged();
         } catch (Throwable ignored) {
         }
     }
@@ -328,6 +339,26 @@ public class CraftLauncherActivity extends NativeActivity {
             }
             imeBridgeView = edit;
         });
+    }
+
+    public String listCraftLinksJson() {
+        return CraftLinkProvider.readLinksJson(this);
+    }
+
+    public String listLivePeersJson() {
+        return CraftLinkProvider.readPeersJson(this);
+    }
+
+    public boolean deleteCraftLink(String linkId) {
+        boolean ok = CraftLinkProvider.deleteLinkById(this, linkId);
+        if (ok) {
+            deliverLinksChanged();
+        }
+        return ok;
+    }
+
+    public int getServedFontsCount() {
+        return CraftLinkProvider.countLocalFonts(this);
     }
 
     public String getFilesDirPath() {

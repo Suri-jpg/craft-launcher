@@ -242,6 +242,31 @@ pub fn sync_fonts_to_shared_folder() {
     });
 }
 
+pub fn list_craft_links() -> String {
+    call_string_noarg("listCraftLinksJson").unwrap_or_else(|| "[]".into())
+}
+
+pub fn list_live_peers() -> String {
+    call_string_noarg("listLivePeersJson").unwrap_or_else(|| "[]".into())
+}
+
+pub fn delete_craft_link(link_id: &str) {
+    let _ = with_activity(|env, act| {
+        let id = env.new_string(link_id).map_err(|e| e.to_string())?;
+        let obj = JObject::from(id);
+        env.call_method(act, "deleteCraftLink", "(Ljava/lang/String;)Z", &[JValue::Object(&obj)]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+pub fn shared_fonts_served_count() -> usize {
+    with_activity(|env, act| {
+        let n = env.call_method(act, "getServedFontsCount", "()I", &[]).map_err(|e| e.to_string())?.i().map_err(|e| e.to_string())?;
+        Ok(n.max(0) as usize)
+    })
+    .unwrap_or(0)
+}
+
 pub fn set_soft_keyboard_visible(visible: bool) {
     let _ = with_activity(|env, act| {
         env.call_method(act, "setSoftKeyboardVisible", "(Z)V", &[JValue::Bool(jboolean::from(visible))]).map_err(|e| e.to_string())?;
@@ -340,6 +365,15 @@ pub extern "system" fn Java_ai_storyteller_craftlauncher_CraftLauncherActivity_n
 ) {
     let Ok(app) = env.get_string(&app_id) else { return };
     shell::hub().push_backend_event(Event::Progress { app: String::from(app), phase: JobPhase::Installing });
+}
+
+// SAFETY: Called by `CraftLauncherActivity` via JNI when Craft Link records or live peers change.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_storyteller_craftlauncher_CraftLauncherActivity_nativeOnLinksChanged(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    shell::hub().mark_links_dirty();
 }
 
 // SAFETY: Called by `CraftLauncherActivity` via JNI when download/install completes or fails.

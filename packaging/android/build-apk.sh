@@ -30,6 +30,7 @@ cp "$ROOT_DIR/assets/app-icon/hicolor/512x512/apps/ai.storyteller.artcraft-launc
 
 javac --release 11 -cp "$ANDROID_JAR" -d "$WORK_DIR/classes" \
   "$ROOT_DIR/packaging/android/java/ai/storyteller/craftlauncher/CraftLauncherActivity.java" \
+  "$ROOT_DIR/packaging/android/java/ai/storyteller/craftlauncher/CraftLinkProvider.java" \
   "$ROOT_DIR/packaging/android/java/ai/storyteller/craftlauncher/DownloadService.java"
 
 find "$WORK_DIR/classes" -name '*.class' -print0 | xargs -0 "$D8" --min-api 26 --lib "$ANDROID_JAR" --output "$WORK_DIR/dex"

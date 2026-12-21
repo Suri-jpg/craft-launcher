@@ -8,6 +8,11 @@
         android:minSdkVersion="26"
         android:targetSdkVersion="35" />
 
+    <permission
+        android:name="ai.storyteller.craftlink.permission.ACCESS"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="ai.storyteller.craftlink.permission.ACCESS" />
+
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -57,7 +62,21 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="craft" android:host="launcher" />
+            </intent-filter>
         </activity>
+
+        <provider
+            android:name="ai.storyteller.craftlauncher.CraftLinkProvider"
+            android:authorities="ai.storyteller.craftlink.provider"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:readPermission="ai.storyteller.craftlink.permission.ACCESS"
+            android:writePermission="ai.storyteller.craftlink.permission.ACCESS" />
 
         <service
             android:name="ai.storyteller.craftlauncher.DownloadService"

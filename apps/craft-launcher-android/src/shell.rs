@@ -20,6 +20,7 @@ pub struct ShellHub {
     backend_state: Mutex<Option<Arc<Mutex<BackendState>>>>,
     bridge: Mutex<Option<Arc<dyn AndroidBridge>>>,
     redetect_requested: AtomicBool,
+    links_dirty: AtomicBool,
 }
 
 static HUB: OnceLock<Arc<ShellHub>> = OnceLock::new();
@@ -33,6 +34,7 @@ pub fn hub() -> Arc<ShellHub> {
             backend_state: Mutex::new(None),
             bridge: Mutex::new(None),
             redetect_requested: AtomicBool::new(false),
+            links_dirty: AtomicBool::new(true),
         })
     }))
 }
@@ -63,6 +65,15 @@ impl ShellHub {
 
     pub fn take_redetect(&self) -> bool {
         self.redetect_requested.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn mark_links_dirty(&self) {
+        self.links_dirty.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub fn take_links_dirty(&self) -> bool {
+        self.links_dirty.swap(false, Ordering::Relaxed)
     }
 
     pub fn push_backend_event(&self, ev: Event) {
@@ -269,6 +280,7 @@ struct AndroidShell {
     last_saved_settings: String,
     last_settings_check: Instant,
     last_font_sync: Instant,
+    link_hub: crate::link_hub::LinkHubState,
 }
 
 pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
@@ -307,6 +319,7 @@ pub fn run_android(android_app: AndroidApp) -> Result<(), String> {
                 last_saved_settings,
                 last_settings_check: Instant::now(),
                 last_font_sync: Instant::now(),
+                link_hub: crate::link_hub::LinkHubState::default(),
             }))
         }),
     )
@@ -361,7 +374,11 @@ impl eframe::App for AndroidShell {
             s.spacing.scroll.bar_width = 12.0;
             s.spacing.scroll.floating_width = 10.0;
         });
+        if self.hub.take_links_dirty() {
+            self.link_hub.mark_dirty();
+        }
         self.ui.ui(ui, &mut self.host);
+        self.link_hub.show(ui.ctx());
 
         let (wants_ime, open_url) = ui.ctx().output(|o| {
             let url = o.commands.iter().find_map(|c| match c {
