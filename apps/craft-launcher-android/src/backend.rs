@@ -147,12 +147,30 @@ impl AndroidBackend {
         }
     }
 
+    fn has_cached_apk(files_root: Option<&PathBuf>, app_id: &str) -> bool {
+        let Some(dir) = files_root.map(|r| r.join("apks").join(app_id)) else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let is_apk = entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+            is_apk && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 100 * 1024)
+        })
+    }
+
     pub fn run_detect_with(state: &Arc<Mutex<BackendState>>, bridge: &Arc<dyn AndroidBridge>) {
         let bridge = Arc::clone(bridge);
         let state = Arc::clone(state);
         std::thread::spawn(move || {
             let mut batch = Vec::new();
             let mut map = HashMap::new();
+            let files_root = bridge.get_files_dir().map(PathBuf::from);
             for spec in TABLET_APPS {
                 let info = bridge.query_installed(spec.package_name);
                 let installed = info.as_ref().map(|p| Installed {
@@ -169,6 +187,9 @@ impl AndroidBackend {
                 }
                 if installed.is_some() {
                     batch.push(Event::Installable { app: spec.id.to_string(), installable: true });
+                }
+                if Self::has_cached_apk(files_root.as_ref(), spec.id) {
+                    batch.push(Event::ReadyToInstall { app: spec.id.to_string(), ready: true });
                 }
                 batch.push(Event::Detected { app: spec.id.to_string(), installed });
             }
