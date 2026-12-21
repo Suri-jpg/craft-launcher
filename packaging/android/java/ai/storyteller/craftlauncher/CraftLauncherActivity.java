@@ -84,11 +84,43 @@ public class CraftLauncherActivity extends NativeActivity {
     private static native void nativeOnSafeAreaInsets(int left, int top, int right, int bottom);
     private static native void nativeOnResume();
     private static native void nativeOnDownloadProgress(String appId, long done, long total);
+    private static native void nativeOnDownloadReady(String appId, String label);
     private static native void nativeOnInstallPhase(String appId);
     private static native void nativeOnJobFinished(String appId, boolean ok, String message);
 
+    private static volatile boolean nativeLoaded = true;
+
+    static void deliverDownloadProgress(String appId, long done, long total) {
+        if (!nativeLoaded) {
+            return;
+        }
+        try {
+            nativeOnDownloadProgress(appId, done, total);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void deliverDownloadReady(String appId, String label) {
+        if (!nativeLoaded) {
+            return;
+        }
+        try {
+            nativeOnDownloadReady(appId, label);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void deliverJobFinished(String appId, boolean ok, String message) {
+        if (!nativeLoaded) {
+            return;
+        }
+        try {
+            nativeOnJobFinished(appId, ok, message);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
-    private final ConcurrentHashMap<String, AtomicBoolean> cancelledDownloads = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PendingInstall> pendingInstalls = new ConcurrentHashMap<>();
     private final AtomicInteger pendingRequestSeq = new AtomicInteger(1000);
     private final AtomicInteger notifIdSeq = new AtomicInteger(200);
@@ -141,21 +173,15 @@ public class CraftLauncherActivity extends NativeActivity {
                 return;
             }
 
-            if (apkPath != null) {
-                File f = new File(apkPath);
-                if (f.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    f.delete();
-                }
-            }
-
             if (appId == null) {
                 return;
             }
             if (status == PackageInstaller.STATUS_SUCCESS) {
+                DownloadService.clearReadyApk(context, appId, apkPath);
                 nativeOnJobFinished(appId, true, "");
                 nativeOnResume();
             } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+                // Keep the downloaded APK so the user can retry installing without re-downloading.
                 nativeOnJobFinished(appId, false, "install-cancelled");
             } else {
                 String friendly = (msg != null && !msg.isEmpty())
@@ -370,7 +396,7 @@ public class CraftLauncherActivity extends NativeActivity {
 
     public String getStorageInfo() {
         try {
-            File apkDir = new File(getCacheDir(), "apks");
+            File apkDir = new File(getFilesDir(), "apks");
             long cacheBytes = sumDirBytes(apkDir);
             StatFs stat = new StatFs(getCacheDir().getAbsolutePath());
             long free = stat.getAvailableBytes();
@@ -401,16 +427,22 @@ public class CraftLauncherActivity extends NativeActivity {
     }
 
     public void clearDownloadCache() {
-        File apkDir = new File(getCacheDir(), "apks");
-        File[] files = apkDir.listFiles();
+        File apkDir = new File(getFilesDir(), "apks");
+        deleteDirContents(apkDir);
+        getSharedPreferences(DownloadService.PREFS_READY_APKS, MODE_PRIVATE).edit().clear().apply();
+    }
+
+    private static void deleteDirContents(File dir) {
+        File[] files = dir.listFiles();
         if (files == null) {
             return;
         }
         for (File f : files) {
-            if (f.isFile()) {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
+            if (f.isDirectory()) {
+                deleteDirContents(f);
             }
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
         }
     }
 
@@ -562,211 +594,70 @@ public class CraftLauncherActivity extends NativeActivity {
         }
     }
 
-    public void startDownloadAndInstall(
+    public void startDownloadOnly(
             final String appId,
             final String urlStr,
             final String fileName,
             final String packageName,
             final boolean isDowngrade) {
-        final AtomicBoolean cancelled = new AtomicBoolean(false);
-        cancelledDownloads.put(appId, cancelled);
-
-        downloadExecutor.execute(() -> {
-            File apkDir = new File(getCacheDir(), "apks");
-            if (!apkDir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                apkDir.mkdirs();
+        Intent svc = new Intent(this, DownloadService.class);
+        svc.setAction(DownloadService.ACTION_START);
+        svc.putExtra(DownloadService.EXTRA_APP_ID, appId);
+        svc.putExtra(DownloadService.EXTRA_URL, urlStr);
+        svc.putExtra(DownloadService.EXTRA_FILE_NAME, fileName);
+        svc.putExtra(DownloadService.EXTRA_PACKAGE_NAME, packageName);
+        svc.putExtra(DownloadService.EXTRA_IS_DOWNGRADE, isDowngrade);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(svc);
+            } else {
+                startService(svc);
             }
-            String safeName = fileName.replaceAll("[^A-Za-z0-9._-]", "_");
-            File apkFile = new File(apkDir, safeName);
-            HttpURLConnection conn = null;
-            try {
-                conn = openFollowingRedirects(urlStr, "application/octet-stream", null, "identity");
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    nativeOnJobFinished(appId, false, "Falha ao baixar APK (HTTP " + code + ").");
-                    return;
-                }
-                final String finalUrl = conn.getURL().toString();
-                long total = conn.getContentLengthLong();
-                if (total < 0) {
-                    total = 0;
-                }
-                String acceptRanges = conn.getHeaderField("Accept-Ranges");
-                boolean supportsRange = total >= (4L * 1024L * 1024L)
-                        && acceptRanges != null
-                        && acceptRanges.toLowerCase(Locale.ROOT).contains("bytes");
-
-                nativeOnDownloadProgress(appId, 0, total);
-
-                boolean parallelOk = false;
-                if (supportsRange) {
-                    conn.disconnect();
-                    conn = null;
-                    parallelOk = downloadParallelRanges(appId, finalUrl, total, apkFile, cancelled);
-                }
-
-                if (!parallelOk) {
-                    if (cancelled.get()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        apkFile.delete();
-                        nativeOnJobFinished(appId, false, "cancelled");
-                        return;
-                    }
-                    if (conn == null) {
-                        conn = openFollowingRedirects(finalUrl, "application/octet-stream", null, "identity");
-                        int retryCode = conn.getResponseCode();
-                        if (retryCode < 200 || retryCode >= 300) {
-                            nativeOnJobFinished(appId, false, "Falha ao baixar APK (HTTP " + retryCode + ").");
-                            return;
-                        }
-                    }
-                    long done = 0;
-                    long lastEmit = System.currentTimeMillis();
-                    byte[] buf = new byte[256 * 1024];
-                    try (InputStream in = new BufferedInputStream(conn.getInputStream(), 256 * 1024);
-                         OutputStream out = new BufferedOutputStream(new FileOutputStream(apkFile), 512 * 1024)) {
-                        int n;
-                        while ((n = in.read(buf)) >= 0) {
-                            if (cancelled.get()) {
-                                //noinspection ResultOfMethodCallIgnored
-                                apkFile.delete();
-                                nativeOnJobFinished(appId, false, "cancelled");
-                                return;
-                            }
-                            out.write(buf, 0, n);
-                            done += n;
-                            long now = System.currentTimeMillis();
-                            if (now - lastEmit >= 150) {
-                                nativeOnDownloadProgress(appId, done, total);
-                                lastEmit = now;
-                            }
-                        }
-                        out.flush();
-                    }
-                    nativeOnDownloadProgress(appId, done, total > 0 ? total : done);
-                }
-
-                if (cancelled.get()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    apkFile.delete();
-                    nativeOnJobFinished(appId, false, "cancelled");
-                    return;
-                }
-
-                if (isDowngrade && queryInstalledPackage(packageName) != null) {
-                    pendingInstalls.put(packageName, new PendingInstall(appId, packageName, apkFile, true));
-                    runOnUiThread(() -> {
-                        Toast.makeText(
-                                CraftLauncherActivity.this,
-                                "Desinstale a versão atual para voltar à versão escolhida.",
-                                Toast.LENGTH_LONG
-                        ).show();
-                        uninstallPackage(packageName);
-                    });
-                    return;
-                }
-
-                proceedToInstall(appId, packageName, apkFile);
-            } catch (Throwable t) {
-                Log.e(TAG, "Download/install failed for " + appId, t);
-                if (apkFile.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    apkFile.delete();
-                }
-                nativeOnJobFinished(appId, false, "Erro ao baixar: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
-            } finally {
-                cancelledDownloads.remove(appId);
-                if (conn != null) {
-                    conn.disconnect();
-                }
-            }
-        });
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to start DownloadService for " + appId, t);
+            deliverJobFinished(appId, false, "Falha ao iniciar download em segundo plano: " + t.getMessage());
+        }
     }
 
-    private boolean downloadParallelRanges(
+    public boolean hasDownloadedApk(final String appId, final String fileName) {
+        return DownloadService.isApkReady(this, appId, fileName);
+    }
+
+    public boolean installDownloadedApk(
             final String appId,
-            final String finalUrl,
-            final long total,
-            final File apkFile,
-            final AtomicBoolean cancelled) {
-        final int chunks = 6;
-        final long chunkSize = (total + chunks - 1) / chunks;
-        final AtomicLong doneBytes = new AtomicLong(0L);
-        final AtomicLong lastEmitMs = new AtomicLong(System.currentTimeMillis());
-        final AtomicReference<Throwable> firstError = new AtomicReference<>(null);
-        final CountDownLatch latch = new CountDownLatch(chunks);
-
-        try (RandomAccessFile raf = new RandomAccessFile(apkFile, "rw");
-             FileChannel channel = raf.getChannel()) {
-            raf.setLength(total);
-
-            for (int i = 0; i < chunks; i++) {
-                final long start = i * chunkSize;
-                final long end = Math.min(total - 1, start + chunkSize - 1);
-                if (start > end) {
-                    latch.countDown();
-                    continue;
-                }
-                downloadExecutor.execute(() -> {
-                    HttpURLConnection c = null;
-                    try {
-                        URL u = new URL(finalUrl);
-                        c = (HttpURLConnection) u.openConnection();
-                        c.setInstanceFollowRedirects(true);
-                        c.setConnectTimeout(15_000);
-                        c.setReadTimeout(60_000);
-                        c.setRequestMethod("GET");
-                        c.setRequestProperty("User-Agent", "CraftLauncher-Android");
-                        c.setRequestProperty("Accept", "application/octet-stream");
-                        c.setRequestProperty("Accept-Encoding", "identity");
-                        c.setRequestProperty("Range", "bytes=" + start + "-" + end);
-                        int code = c.getResponseCode();
-                        if (code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
-                            throw new IOException("Range HTTP " + code);
-                        }
-                        byte[] buf = new byte[256 * 1024];
-                        long pos = start;
-                        try (InputStream in = new BufferedInputStream(c.getInputStream(), 256 * 1024)) {
-                            int n;
-                            while ((n = in.read(buf)) >= 0) {
-                                if (cancelled.get() || firstError.get() != null) {
-                                    return;
-                                }
-                                ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
-                                while (bb.hasRemaining()) {
-                                    pos += channel.write(bb, pos);
-                                }
-                                long done = doneBytes.addAndGet(n);
-                                long now = System.currentTimeMillis();
-                                long prev = lastEmitMs.get();
-                                if (now - prev >= 150 && lastEmitMs.compareAndSet(prev, now)) {
-                                    nativeOnDownloadProgress(appId, done, total);
-                                }
-                            }
-                        }
-                    } catch (Throwable t) {
-                        firstError.compareAndSet(null, t);
-                    } finally {
-                        if (c != null) {
-                            c.disconnect();
-                        }
-                        latch.countDown();
-                    }
-                });
-            }
-
-            latch.await();
-            channel.force(false);
-        } catch (Throwable t) {
-            firstError.compareAndSet(null, t);
-        }
-
-        if (cancelled.get() || firstError.get() != null) {
+            final String fileName,
+            final String packageName,
+            final boolean isDowngrade) {
+        final File apkFile = DownloadService.apkFileFor(this, appId, fileName);
+        if (!apkFile.exists() || apkFile.length() <= 1024L * 100L) {
             return false;
         }
-        nativeOnDownloadProgress(appId, total, total);
+        downloadExecutor.execute(() -> {
+            if (isDowngrade && queryInstalledPackage(packageName) != null) {
+                pendingInstalls.put(packageName, new PendingInstall(appId, packageName, apkFile, true));
+                runOnUiThread(() -> {
+                    Toast.makeText(
+                            CraftLauncherActivity.this,
+                            "Desinstale a versão atual para voltar à versão escolhida.",
+                            Toast.LENGTH_LONG
+                    ).show();
+                    uninstallPackage(packageName);
+                });
+                return;
+            }
+            proceedToInstall(appId, packageName, apkFile);
+        });
         return true;
+    }
+
+    public void cancelDownload(String appId) {
+        Intent svc = new Intent(this, DownloadService.class);
+        svc.setAction(DownloadService.ACTION_CANCEL);
+        svc.putExtra(DownloadService.EXTRA_APP_ID, appId);
+        try {
+            startService(svc);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void proceedToInstall(String appId, String packageName, File apkFile) {
@@ -877,13 +768,6 @@ public class CraftLauncherActivity extends NativeActivity {
                 } catch (Throwable ignored) {
                 }
             }
-        }
-    }
-
-    public void cancelDownload(String appId) {
-        AtomicBoolean flag = cancelledDownloads.get(appId);
-        if (flag != null) {
-            flag.set(true);
         }
     }
 

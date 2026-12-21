@@ -72,10 +72,38 @@ impl ShellHub {
         self.wake();
     }
 
-    pub fn finish_job(&self, app: &str, result: Result<String, String>) {
+    pub fn mark_download_ready(&self, app: &str, label: String) {
+        let msg = format!("{label} baixado! Toque em Instalar para instalar no tablet.");
         let next_app = if let Some(st) = self.backend_state.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
             guard.active_jobs.remove(app);
+            guard.events.push(Event::ReadyToInstall { app: app.to_string(), ready: true });
+            guard.events.push(Event::JobFinished { app: app.to_string(), result: Ok(msg) });
+            if guard.active_jobs.is_empty() && !guard.install_queue.is_empty() {
+                Some(guard.install_queue.remove(0))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(next) = next_app
+            && let Some(st) = self.backend_state.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && let Some(br) = self.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            AndroidBackend::start_install_for(st, br, next, None);
+        }
+        self.wake();
+    }
+
+    pub fn finish_job(&self, app: &str, result: Result<String, String>) {
+        let succeeded = result.is_ok();
+        let next_app = if let Some(st) = self.backend_state.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_jobs.remove(app);
+            if succeeded {
+                guard.events.push(Event::ReadyToInstall { app: app.to_string(), ready: false });
+            }
             guard.events.push(Event::JobFinished { app: app.to_string(), result });
             if guard.active_jobs.is_empty() && !guard.install_queue.is_empty() {
                 Some(guard.install_queue.remove(0))
@@ -120,8 +148,16 @@ impl AndroidBridge for JniBridgeImpl {
         jni_bridge::http_get_cached(url, etag)
     }
 
-    fn start_download_and_install(&self, app_id: &str, url: &str, file_name: &str, package_name: &str, is_downgrade: bool) {
-        jni_bridge::start_download_and_install(app_id, url, file_name, package_name, is_downgrade);
+    fn start_download_only(&self, app_id: &str, url: &str, file_name: &str, package_name: &str, is_downgrade: bool) {
+        jni_bridge::start_download_only(app_id, url, file_name, package_name, is_downgrade);
+    }
+
+    fn has_downloaded_apk(&self, app_id: &str, file_name: &str) -> bool {
+        jni_bridge::has_downloaded_apk(app_id, file_name)
+    }
+
+    fn install_downloaded_apk(&self, app_id: &str, file_name: &str, package_name: &str, is_downgrade: bool) -> bool {
+        jni_bridge::install_downloaded_apk(app_id, file_name, package_name, is_downgrade)
     }
 
     fn cancel_download(&self, app_id: &str) {

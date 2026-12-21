@@ -58,7 +58,9 @@ pub trait AndroidBridge: Send + Sync + 'static {
     fn get_files_dir(&self) -> Option<String>;
     fn get_locale(&self) -> Option<String>;
     fn http_get_cached(&self, url: &str, etag: Option<&str>) -> Result<HttpCached, String>;
-    fn start_download_and_install(&self, app_id: &str, url: &str, file_name: &str, package_name: &str, is_downgrade: bool);
+    fn start_download_only(&self, app_id: &str, url: &str, file_name: &str, package_name: &str, is_downgrade: bool);
+    fn has_downloaded_apk(&self, app_id: &str, file_name: &str) -> bool;
+    fn install_downloaded_apk(&self, app_id: &str, file_name: &str, package_name: &str, is_downgrade: bool) -> bool;
     fn cancel_download(&self, app_id: &str);
     fn launch_package(&self, package_name: &str) -> Result<(), String>;
     fn uninstall_package(&self, package_name: &str) -> Result<(), String>;
@@ -192,12 +194,17 @@ impl AndroidBackend {
                 let url = format!("https://api.github.com/repos/{}/releases?per_page=20", spec.repo);
                 match Self::fetch_releases_cached(&bridge, spec.id, &url) {
                     Ok(list) => {
+                        let ready = list
+                            .first()
+                            .and_then(|r| r.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".apk")))
+                            .is_some_and(|a| bridge.has_downloaded_apk(spec.id, &a.name));
                         let latest = list.first().cloned().map_or(LatestRelease::None, LatestRelease::Found);
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         st.releases.insert(spec.id.to_string(), list);
                         if st.installed.contains_key(spec.id) {
                             st.events.push(Event::Installable { app: spec.id.to_string(), installable: true });
                         }
+                        st.events.push(Event::ReadyToInstall { app: spec.id.to_string(), ready });
                         st.events.push(Event::Latest { app: spec.id.to_string(), latest, from: Origin::GitHub });
                     }
                     Err(err) => {
@@ -215,8 +222,11 @@ impl AndroidBackend {
             if let Ok(list) = Self::fetch_releases_cached(&bridge, "launcher", &launcher_url)
                 && let Some(latest) = list.first().cloned()
             {
-                let newer = match (bridge.self_version().and_then(|s| version::parse(&s.version_name)), latest.version.as_ref()) {
-                    (Some(cur), Some(rel)) => rel > &cur,
+                let cur_pkg = bridge.self_version();
+                let cur_ver = cur_pkg.as_ref().and_then(|s| version::parse(&s.version_name));
+                log::info!("CraftLauncher self-update check: installed={cur_pkg:?}, latest={:?}", latest.version);
+                let newer = match (cur_ver.as_ref(), latest.version.as_ref()) {
+                    (Some(cur), Some(rel)) => rel > cur,
                     _ => false,
                 };
                 if newer {
@@ -296,6 +306,18 @@ impl AndroidBackend {
             (Some(cur), Some(target)) => target < &cur,
             _ => false,
         };
+        // If the APK is already downloaded on disk, launch Android's installer immediately!
+        if bridge.has_downloaded_apk(&app, &apk.name)
+            && bridge.install_downloaded_apk(&app, &apk.name, spec.package_name, is_downgrade)
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_jobs.insert(app.clone(), true);
+            st.events.push(Event::ReadyToInstall { app: app.clone(), ready: true });
+            st.events.push(Event::Progress { app, phase: JobPhase::Installing });
+            drop(st);
+            bridge.wake();
+            return;
+        }
         {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.active_jobs.insert(app.clone(), true);
@@ -305,14 +327,29 @@ impl AndroidBackend {
             });
         }
         bridge.wake();
-        bridge.start_download_and_install(&app, &apk.url, &apk.name, spec.package_name, is_downgrade);
+        bridge.start_download_only(&app, &apk.url, &apk.name, spec.package_name, is_downgrade);
     }
 
     fn start_launcher_self_update(&self) {
         let rel = self.state.lock().unwrap_or_else(|e| e.into_inner()).launcher_latest.clone();
         let Some(rel) = rel else { return };
         let Some(apk) = rel.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".apk")) else { return };
-        self.bridge.start_download_and_install(
+        if self.bridge.has_downloaded_apk(LAUNCHER_ID, &apk.name)
+            && self.bridge.install_downloaded_apk(LAUNCHER_ID, &apk.name, "ai.storyteller.craftlauncher.tablet", false)
+        {
+            Self::push_event(
+                &self.state,
+                Event::Progress { app: LAUNCHER_ID.into(), phase: JobPhase::Installing },
+                &self.bridge,
+            );
+            return;
+        }
+        Self::push_event(
+            &self.state,
+            Event::Progress { app: LAUNCHER_ID.into(), phase: JobPhase::Downloading { done: 0, total: apk.size } },
+            &self.bridge,
+        );
+        self.bridge.start_download_only(
             LAUNCHER_ID,
             &apk.url,
             &apk.name,

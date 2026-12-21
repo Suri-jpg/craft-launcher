@@ -115,7 +115,7 @@ pub fn http_get_cached(url: &str, etag: Option<&str>) -> Result<HttpCached, Stri
     })
 }
 
-pub fn start_download_and_install(app_id: &str, url: &str, file_name: &str, package_name: &str, is_downgrade: bool) {
+pub fn start_download_only(app_id: &str, url: &str, file_name: &str, package_name: &str, is_downgrade: bool) {
     let _ = with_activity(|env, act| {
         let a = env.new_string(app_id).map_err(|e| e.to_string())?;
         let u = env.new_string(url).map_err(|e| e.to_string())?;
@@ -124,13 +124,49 @@ pub fn start_download_and_install(app_id: &str, url: &str, file_name: &str, pack
         let (ao, uo, fo, po) = (JObject::from(a), JObject::from(u), JObject::from(f), JObject::from(p));
         env.call_method(
             act,
-            "startDownloadAndInstall",
+            "startDownloadOnly",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
             &[JValue::Object(&ao), JValue::Object(&uo), JValue::Object(&fo), JValue::Object(&po), JValue::Bool(jboolean::from(is_downgrade))],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
     });
+}
+
+pub fn has_downloaded_apk(app_id: &str, file_name: &str) -> bool {
+    with_activity(|env, act| {
+        let a = env.new_string(app_id).map_err(|e| e.to_string())?;
+        let f = env.new_string(file_name).map_err(|e| e.to_string())?;
+        let (ao, fo) = (JObject::from(a), JObject::from(f));
+        let ok = env
+            .call_method(act, "hasDownloadedApk", "(Ljava/lang/String;Ljava/lang/String;)Z", &[JValue::Object(&ao), JValue::Object(&fo)])
+            .map_err(|e| e.to_string())?
+            .z()
+            .map_err(|e| e.to_string())?;
+        Ok(ok)
+    })
+    .unwrap_or(false)
+}
+
+pub fn install_downloaded_apk(app_id: &str, file_name: &str, package_name: &str, is_downgrade: bool) -> bool {
+    with_activity(|env, act| {
+        let a = env.new_string(app_id).map_err(|e| e.to_string())?;
+        let f = env.new_string(file_name).map_err(|e| e.to_string())?;
+        let p = env.new_string(package_name).map_err(|e| e.to_string())?;
+        let (ao, fo, po) = (JObject::from(a), JObject::from(f), JObject::from(p));
+        let ok = env
+            .call_method(
+                act,
+                "installDownloadedApk",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z",
+                &[JValue::Object(&ao), JValue::Object(&fo), JValue::Object(&po), JValue::Bool(jboolean::from(is_downgrade))],
+            )
+            .map_err(|e| e.to_string())?
+            .z()
+            .map_err(|e| e.to_string())?;
+        Ok(ok)
+    })
+    .unwrap_or(false)
 }
 
 pub fn cancel_download(app_id: &str) {
@@ -279,6 +315,20 @@ pub extern "system" fn Java_ai_storyteller_craftlauncher_CraftLauncherActivity_n
         app: String::from(app),
         phase: JobPhase::Downloading { done: done.max(0) as u64, total: total.max(0) as u64 },
     });
+}
+
+// SAFETY: Called by `CraftLauncherActivity` via JNI when a background download completes and waits for manual install.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_storyteller_craftlauncher_CraftLauncherActivity_nativeOnDownloadReady(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    app_id: JString<'_>,
+    label: JString<'_>,
+) {
+    let Ok(app) = env.get_string(&app_id) else { return };
+    let app_str = String::from(app);
+    let label_str = env.get_string(&label).map(String::from).unwrap_or_else(|_| app_str.clone());
+    shell::hub().mark_download_ready(&app_str, label_str);
 }
 
 // SAFETY: Called by `CraftLauncherActivity` via JNI when an APK download transitions to installing.
