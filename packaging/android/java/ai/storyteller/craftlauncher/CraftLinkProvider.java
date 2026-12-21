@@ -257,14 +257,14 @@ public class CraftLinkProvider extends ContentProvider {
         }
         String first = segs.get(0);
         if ("fonts".equals(first)) {
-            MatrixCursor cursor = new MatrixCursor(new String[]{"name", "size", "uri"});
+            MatrixCursor cursor = new MatrixCursor(new String[]{"name", "size", "uri", "mtime"});
             for (File f : collectFonts(ctx)) {
                 String safe = safeSegment(f.getName());
                 if (safe.isEmpty()) {
                     continue;
                 }
                 String fileUri = "content://" + AUTHORITY + "/files/fonts/" + safe;
-                cursor.addRow(new Object[]{safe, f.length(), fileUri});
+                cursor.addRow(new Object[]{safe, f.length(), fileUri, f.lastModified()});
             }
             return cursor;
         }
@@ -404,6 +404,33 @@ public class CraftLinkProvider extends ContentProvider {
                     out.putBoolean("ok", false);
                     return out;
                 }
+            }
+            CraftLauncherActivity.deliverLinksChanged();
+            out.putBoolean("ok", true);
+            return out;
+        }
+        if ("unregisterPeer".equals(method) && extras != null) {
+            String app = safeSegment(extras.getString("app"));
+            int port = extras.getInt("port", 0);
+            if (app.isEmpty()) {
+                out.putBoolean("ok", false);
+                return out;
+            }
+            synchronized (LOCK) {
+                JSONArray arr = readJsonArray(peersJsonFile(ctx));
+                JSONArray next = new JSONArray();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) {
+                        continue;
+                    }
+                    boolean sameApp = app.equals(o.optString("app"));
+                    boolean samePort = port <= 0 || port == o.optInt("port", 0);
+                    if (!(sameApp && samePort)) {
+                        next.put(o);
+                    }
+                }
+                writeJsonArray(peersJsonFile(ctx), next);
             }
             CraftLauncherActivity.deliverLinksChanged();
             out.putBoolean("ok", true);

@@ -179,6 +179,17 @@ public class DownloadService extends Service {
     }
 
     @Override
+    public void onTimeout(int startId, int fgsType) {
+        Log.w(TAG, "dataSync foreground service timeout reached; stopping cleanly.");
+        for (AtomicBoolean flag : activeCancels.values()) {
+            flag.set(true);
+        }
+        releaseLocks();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf(startId);
+    }
+
+    @Override
     public void onDestroy() {
         for (AtomicBoolean flag : activeCancels.values()) {
             flag.set(true);
@@ -338,8 +349,8 @@ public class DownloadService extends Service {
                         c.setRequestProperty("Accept-Encoding", "identity");
                         c.setRequestProperty("Range", "bytes=" + start + "-" + end);
                         int code = c.getResponseCode();
-                        if (code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
-                            throw new IOException("Range HTTP " + code);
+                        if (code != HttpURLConnection.HTTP_PARTIAL) {
+                            throw new IOException("Expected HTTP 206 Partial Content, got " + code);
                         }
                         byte[] buf = new byte[256 * 1024];
                         long pos = start;

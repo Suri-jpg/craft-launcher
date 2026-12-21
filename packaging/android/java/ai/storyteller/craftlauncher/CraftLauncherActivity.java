@@ -74,6 +74,7 @@ public class CraftLauncherActivity extends NativeActivity {
     private static final String NOTIF_CHANNEL_ID = "craft_updates";
     private static final String PREFS_SHARED_FONTS = "craft_shared_fonts";
     private static final int REQ_SHARED_FONTS = 0x4F01;
+    private static final int REQ_POST_NOTIFICATIONS = 0x4F02;
     private static final int MAX_REDIRECTS = 6;
 
     static {
@@ -625,12 +626,29 @@ public class CraftLauncherActivity extends NativeActivity {
         }
     }
 
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    runOnUiThread(() -> {
+                        try {
+                            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_POST_NOTIFICATIONS);
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     public void startDownloadOnly(
             final String appId,
             final String urlStr,
             final String fileName,
             final String packageName,
             final boolean isDowngrade) {
+        requestNotificationPermissionIfNeeded();
         Intent svc = new Intent(this, DownloadService.class);
         svc.setAction(DownloadService.ACTION_START);
         svc.putExtra(DownloadService.EXTRA_APP_ID, appId);
