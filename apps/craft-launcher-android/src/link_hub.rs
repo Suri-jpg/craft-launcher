@@ -20,7 +20,6 @@ pub struct LinkRecord {
     pub target_app: String,
     pub file_name: String,
     pub doc_name: String,
-    pub format: String,
     pub epoch: u64,
     pub sha256: String,
     pub size: u64,
@@ -30,7 +29,6 @@ pub struct LinkRecord {
 #[derive(Clone, Debug)]
 pub struct PeerRecord {
     pub app: String,
-    pub port: u64,
 }
 
 pub struct LinkHubState {
@@ -375,7 +373,6 @@ fn parse_links_json(raw: &str) -> Vec<LinkRecord> {
             target_app: item["target_app"].as_str().unwrap_or("craft").to_string(),
             file_name: item["file_name"].as_str().unwrap_or_default().to_string(),
             doc_name: item["doc_name"].as_str().unwrap_or("Documento").to_string(),
-            format: item["format"].as_str().unwrap_or("file").to_string(),
             epoch: item["epoch"].as_u64().unwrap_or(1),
             sha256: item["sha256"].as_str().unwrap_or_default().to_string(),
             size: item["size"].as_u64().unwrap_or(0),
@@ -391,8 +388,7 @@ fn parse_peers_json(raw: &str) -> Vec<PeerRecord> {
     arr.into_iter()
         .filter_map(|item| {
             let app = item["app"].as_str()?.to_string();
-            let port = item["port"].as_u64()?;
-            Some(PeerRecord { app, port })
+            Some(PeerRecord { app })
         })
         .collect()
 }
