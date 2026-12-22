@@ -235,6 +235,13 @@ pub fn open_shared_fonts_picker() {
     });
 }
 
+pub fn open_install_fonts_picker() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "openInstallFontsPicker", "()V", &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
 pub fn sync_fonts_to_shared_folder() {
     let _ = with_activity(|env, act| {
         env.call_method(act, "syncFontsToSharedFolder", "()V", &[]).map_err(|e| e.to_string())?;

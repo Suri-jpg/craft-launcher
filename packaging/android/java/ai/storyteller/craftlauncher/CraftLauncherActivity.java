@@ -65,6 +65,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import android.content.ClipData;
+import android.provider.OpenableColumns;
+import android.view.WindowInsetsController;
 
 public class CraftLauncherActivity extends NativeActivity {
     private static final String TAG = "CraftLauncher";
@@ -75,6 +80,7 @@ public class CraftLauncherActivity extends NativeActivity {
     private static final String PREFS_SHARED_FONTS = "craft_shared_fonts";
     private static final int REQ_SHARED_FONTS = 0x4F01;
     private static final int REQ_POST_NOTIFICATIONS = 0x4F02;
+    private static final int REQ_INSTALL_FONTS = 0x4F03;
     private static final int MAX_REDIRECTS = 6;
 
     static {
@@ -521,9 +527,43 @@ public class CraftLauncherActivity extends NativeActivity {
         });
     }
 
+    public void openInstallFontsPicker() {
+        runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                startActivityForResult(intent, REQ_INSTALL_FONTS);
+            } catch (Throwable t) {
+                Log.w(TAG, "openInstallFontsPicker failed", t);
+                Toast.makeText(this, "Não foi possível abrir o explorador de arquivos.", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_INSTALL_FONTS && resultCode == Activity.RESULT_OK && data != null) {
+            final List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) {
+                        uris.add(u);
+                    }
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            if (!uris.isEmpty()) {
+                installFontUrisAsync(uris);
+            }
+            return;
+        }
         if (requestCode == REQ_SHARED_FONTS && resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
             Uri treeUri = data.getData();
             int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
@@ -540,6 +580,106 @@ public class CraftLauncherActivity extends NativeActivity {
             Toast.makeText(this, "Pasta Compartilhada de Fontes vinculada!", Toast.LENGTH_SHORT).show();
             syncFontsToSharedFolder();
         }
+    }
+
+    private void installFontUrisAsync(final List<Uri> uris) {
+        downloadExecutor.execute(() -> {
+            File targetDir = new File(getFilesDir(), ".local/share/artcraft/fonts");
+            if (!targetDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                targetDir.mkdirs();
+            }
+            ContentResolver cr = getContentResolver();
+            int installed = 0;
+            byte[] buf = new byte[16 * 1024];
+            for (Uri uri : uris) {
+                String name = queryDisplayName(cr, uri);
+                if (name == null || name.isEmpty()) {
+                    continue;
+                }
+                String low = name.toLowerCase(Locale.ROOT);
+                if (low.endsWith(".zip")) {
+                    try (InputStream raw = cr.openInputStream(uri);
+                         ZipInputStream zin = raw != null ? new ZipInputStream(new BufferedInputStream(raw)) : null) {
+                        if (zin != null) {
+                            ZipEntry entry;
+                            while ((entry = zin.getNextEntry()) != null) {
+                                if (!entry.isDirectory()) {
+                                    String entryName = new File(entry.getName()).getName();
+                                    if (isSupportedFontName(entryName)) {
+                                        File out = new File(targetDir, entryName.replaceAll("[^a-zA-Z0-9._-]", "_"));
+                                        try (OutputStream os = new FileOutputStream(out)) {
+                                            int n;
+                                            while ((n = zin.read(buf)) > 0) {
+                                                os.write(buf, 0, n);
+                                            }
+                                            installed++;
+                                        }
+                                    }
+                                }
+                                zin.closeEntry();
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Failed extracting font zip: " + name, t);
+                    }
+                } else if (isSupportedFontName(name)) {
+                    File out = new File(targetDir, name.replaceAll("[^a-zA-Z0-9._-]", "_"));
+                    try (InputStream in = cr.openInputStream(uri);
+                         OutputStream os = new FileOutputStream(out)) {
+                        if (in != null) {
+                            int n;
+                            while ((n = in.read(buf)) > 0) {
+                                os.write(buf, 0, n);
+                            }
+                            installed++;
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Failed copying font: " + name, t);
+                    }
+                }
+            }
+            final int count = installed;
+            runOnUiThread(() -> {
+                if (count > 0) {
+                    Toast.makeText(
+                            CraftLauncherActivity.this,
+                            count + " fonte(s) instalada(s) para todos os apps Craft!",
+                            Toast.LENGTH_LONG
+                    ).show();
+                } else {
+                    Toast.makeText(
+                            CraftLauncherActivity.this,
+                            "Selecione arquivos .ttf, .otf, .ttc, .otc, .woff2 ou .zip com fontes.",
+                            Toast.LENGTH_LONG
+                    ).show();
+                }
+            });
+            if (count > 0) {
+                deliverLinksChanged();
+                syncFontsToSharedFolder();
+            }
+        });
+    }
+
+    private static boolean isSupportedFontName(String name) {
+        String low = name.toLowerCase(Locale.ROOT);
+        return low.endsWith(".ttf") || low.endsWith(".otf") || low.endsWith(".ttc")
+                || low.endsWith(".otc") || low.endsWith(".woff2");
+    }
+
+    private static String queryDisplayName(ContentResolver cr, Uri uri) {
+        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String s = c.getString(0);
+                if (s != null && !s.isEmpty()) {
+                    return s;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String last = uri.getLastPathSegment();
+        return last != null ? new File(last).getName() : null;
     }
 
     public void syncFontsToSharedFolder() {
@@ -864,8 +1004,23 @@ public class CraftLauncherActivity extends NativeActivity {
                 target.setFocusable(true);
                 target.setFocusableInTouchMode(true);
                 target.requestFocus();
-                imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+                target.post(() -> {
+                    target.requestFocus();
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        WindowInsetsController wic = getWindow().getInsetsController();
+                        if (wic != null) {
+                            wic.show(WindowInsets.Type.ime());
+                        }
+                    }
+                    imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+                });
             } else {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    WindowInsetsController wic = getWindow().getInsetsController();
+                    if (wic != null) {
+                        wic.hide(WindowInsets.Type.ime());
+                    }
+                }
                 imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
             }
         });

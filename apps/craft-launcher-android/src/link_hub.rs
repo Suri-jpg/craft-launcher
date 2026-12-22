@@ -83,8 +83,42 @@ impl LinkHubState {
         let screen = ctx.content_rect();
         let pill_size = vec2(126.0, 32.0);
         let pos = pos2(screen.max.x - pill_size.x - 16.0, screen.max.y - pill_size.y - 44.0);
+        let font_pill_size = vec2(120.0, 32.0);
+        let font_pos = pos2(pos.x - font_pill_size.x - 8.0, pos.y);
         let count = self.links.len();
         let has_peers = !self.peers.is_empty();
+
+        egui::Area::new(egui::Id::unique("craft_install_fonts_pill"))
+            .order(Order::Foreground)
+            .fixed_pos(font_pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (alloc, resp) = ui.allocate_exact_size(font_pill_size, Sense::click());
+                let rect = if resp.is_pointer_button_down_on() { alloc.shrink(1.5) } else { alloc };
+                let bg = if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(44, 36, 20, 245)
+                } else {
+                    Color32::from_rgba_unmultiplied(17, 20, 28, 236)
+                };
+                let p = ui.painter();
+                p.rect_filled(rect.translate(vec2(0.0, 2.0)), CornerRadius::same(16), Color32::from_black_alpha(90));
+                p.rect_filled(rect, CornerRadius::same(16), bg);
+                p.rect_stroke(rect, CornerRadius::same(16), Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 191, 36, 110)), StrokeKind::Inside);
+                p.circle_filled(pos2(rect.min.x + 14.0, rect.center().y), 3.4, Color32::from_rgb(251, 191, 36));
+                p.text(
+                    pos2(rect.min.x + 24.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "+ FONTES",
+                    FontId::proportional(10.5),
+                    Color32::WHITE,
+                );
+                let badge = Rect::from_center_size(pos2(rect.max.x - 18.0, rect.center().y), vec2(22.0, 18.0));
+                p.rect_filled(badge, CornerRadius::same(9), Color32::from_white_alpha(24));
+                p.text(badge.center(), Align2::CENTER_CENTER, self.served_fonts.to_string(), FontId::monospace(10.0), Color32::WHITE);
+                if resp.clicked() {
+                    jni_bridge::open_install_fonts_picker();
+                }
+            });
 
         egui::Area::new(egui::Id::unique("craft_link_hub_pill"))
             .order(Order::Foreground)
@@ -183,6 +217,9 @@ impl LinkHubState {
                             }
                             if hub_button(ui, "ATUALIZAR", vec2(92.0, 30.0), false) {
                                 refresh_clicked = true;
+                            }
+                            if hub_button(ui, "+ FONTES", vec2(92.0, 30.0), false) {
+                                jni_bridge::open_install_fonts_picker();
                             }
                         });
                     });
